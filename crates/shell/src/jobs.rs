@@ -35,6 +35,7 @@ pub enum Msg {
     Tray(os::tray::Event),
     Windows(os::wins::Change),
     Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
+    Downloads(Vec<os::downloads::DownloadItem>),
     Copied(Copied),
     /// The pointer moves with something dragged out of the stash.
     Dragged,

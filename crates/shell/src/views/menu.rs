@@ -57,6 +57,15 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             }
             v.push(None);
             v.push(if t.is_some_and(|t| t.pinned) { i(g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.clone())) } else { i(g::PIN, tr("Pin to the bar"), Act::Pin(id.clone())) });
+            if st.cfg.bar.app_group_for(id).is_none() {
+                for grp in &st.cfg.bar.app_groups {
+                    v.push(i(g::FOLDER, &grp.name, Act::AddToGroup(grp.id.clone(), id.clone())));
+                }
+                let app_id = id.clone();
+                v.push(i(g::ADD, "New folder", Act::Set(std::rc::Rc::new(move |c| {
+                    c.bar.create_app_group("", vec![app_id.clone()]);
+                }))));
+            }
             v.push(if st.cfg.bar.icons.contains_key(id) { i(g::RESTART, tr("Original icon"), Act::ResetIcon(id.clone())) } else { i(g::PICTURE, tr("Change icon…"), Act::ChooseIcon(id.clone())) });
             v.push(i(g::HIDE, tr("Hide from the bar"), Act::HideApp(id.clone())));
             if open {
@@ -99,10 +108,29 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 i(g::DELETE, tr("Remove"), Act::Set(std::rc::Rc::new(move |c| c.bar.folders.retain(|x| *x != gone)))),
             ]
         }
-        Menu::Bar => {
+        Menu::AppGroup(gid) => {
+            vec![
+                i(g::FOLDER, tr("Open"), Act::Toggle(What::AppGroup(gid.clone()))),
+                None,
+                bad(g::DELETE, "Ungroup folder", Act::DeleteAppGroup(gid.clone())),
+            ]
+        }
+        Menu::Bar(island) => {
             let mut v = vec![];
             if st.update.newer().is_some() {
                 v = vec![i(g::DOWNLOAD, tr("Update Smooth"), Act::Open(What::Update)), None];
+            }
+            if let Some(isl) = island {
+                if !st.cfg.bar.edge.vertical() {
+                    let cur = st.cfg.bar.island_edge(*isl);
+                    if cur != smooth_core::config::Edge::Top {
+                        v.push(i(g::UP, "Move to Top", Act::SetIslandEdge(*isl, smooth_core::config::Edge::Top)));
+                    }
+                    if cur != smooth_core::config::Edge::Bottom {
+                        v.push(i(g::DOWN, "Move to Bottom", Act::SetIslandEdge(*isl, smooth_core::config::Edge::Bottom)));
+                    }
+                    v.push(None);
+                }
             }
             v.extend([
                 i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))),
@@ -152,6 +180,33 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 rows.push(bad(g::STOP, tr("End task"), Act::EndProcess(*pid)));
             }
             rows
+        }
+        Menu::Notebook(nb) => {
+            let mut v = vec![
+                i(g::EDIT, "Rename", Act::NotebookRename(nb.clone())),
+                i(g::EDIT, "Blue", Act::NotebookColor(nb.clone(), 1)),
+                i(g::EDIT, "Purple", Act::NotebookColor(nb.clone(), 2)),
+                i(g::EDIT, "Green", Act::NotebookColor(nb.clone(), 3)),
+                i(g::EDIT, "Amber", Act::NotebookColor(nb.clone(), 0)),
+            ];
+            if st.notebooks.len() > 1 {
+                v.push(None);
+                v.push(bad(g::DELETE, tr("Delete"), Act::NotebookDelete(nb.clone())));
+            }
+            v
+        }
+        Menu::UserNote(id) => {
+            let Some(n) = st.user_notes.iter().find(|n| n.id == *id) else { return vec![] };
+            let mut v = vec![
+                i(if n.pinned { g::UNPIN } else { g::PIN }, if n.pinned { "Unpin" } else { "Pin to top" }, Act::UserNotePin(*id)),
+                i(g::COPY, tr("Copy"), Act::UserNoteCopy(*id)),
+            ];
+            if n.trashed {
+                v.push(i(g::REFRESH, "Restore", Act::UserNoteRestore(*id)));
+            }
+            v.push(None);
+            v.push(bad(g::DELETE, if n.trashed { "Delete permanently" } else { tr("Delete") }, Act::UserNoteDelete(*id)));
+            v
         }
         Menu::Stash(id) => {
             let Some(x) = st.stash.items.iter().find(|i| i.id == *id) else { return vec![] };

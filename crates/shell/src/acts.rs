@@ -49,14 +49,32 @@ impl App {
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
             Act::Open(w) => {
-                let from = matches!(w, What::Windows(_)).then_some(at.from);
+                if let What::AppGroup(ref id) = w {
+                    if let Some(g) = self.st.cfg.bar.app_group(id) {
+                        let mut tb = TextBox::default();
+                        tb.text = g.name.clone();
+                        tb.caret = tb.text.len();
+                        tb.anchor = tb.caret;
+                        self.st.drafts.insert(Field::AppGroupName, tb);
+                    }
+                }
+                let from = matches!(w, What::Windows(_) | What::AppGroup(_)).then_some(at.from);
                 self.open(w, Some(at.monitor), from)
             }
             Act::Toggle(w) => {
                 if self.is_open(&w, at.monitor) && !self.soft {
                     self.close(true)
                 } else {
-                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&w).is_some() || matches!(w, What::Widget(smooth_core::config::Island::Apps))).then_some(at.from);
+                    if let What::AppGroup(ref id) = w {
+                        if let Some(g) = self.st.cfg.bar.app_group(id) {
+                            let mut tb = TextBox::default();
+                            tb.text = g.name.clone();
+                            tb.caret = tb.text.len();
+                            tb.anchor = tb.caret;
+                            self.st.drafts.insert(Field::AppGroupName, tb);
+                        }
+                    }
+                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&w).is_some() || matches!(w, What::Widget(smooth_core::config::Island::Apps) | What::AppGroup(_))).then_some(at.from);
                     self.open(w, Some(at.monitor), from)
                 }
             }
@@ -171,6 +189,21 @@ impl App {
                 self.cancel(Tick::Second);
                 self.dirty |= topic::TIMER;
             }
+            Act::StopwatchToggle => {
+                match self.st.stopwatch {
+                    (Some(start), base) => {
+                        self.st.stopwatch = (None, base + start.elapsed());
+                    }
+                    (None, base) => {
+                        self.st.stopwatch = (Some(Instant::now()), base);
+                    }
+                }
+                self.dirty |= topic::CLOCK | topic::TIMER;
+            }
+            Act::StopwatchReset => {
+                self.st.stopwatch = (None, Duration::ZERO);
+                self.dirty |= topic::CLOCK | topic::TIMER;
+            }
 
             Act::Tab(t) => {
                 self.set_field(None);
@@ -211,6 +244,39 @@ impl App {
                 }
                 self.todos_changed();
             }
+            Act::TodoFilter(today) => {
+                self.st.todo_today = today;
+                self.dirty |= topic::LISTS;
+            }
+            Act::WorldClockToggleAdd => {
+                self.st.world_clock_add ^= true;
+                if self.st.world_clock_add {
+                    self.st.drafts.insert(Field::WorldClock, TextBox::default());
+                    self.set_field(Some(Field::WorldClock));
+                } else if self.st.field == Some(Field::WorldClock) {
+                    self.set_field(None);
+                }
+                self.dirty |= topic::CLOCK | topic::VIEW;
+            }
+            Act::WorldClockAdd(city, offset_mins) => {
+                self.set(|c| c.home.world_clocks.push((city, offset_mins)));
+                self.st.world_clock_add = false;
+                if self.st.field == Some(Field::WorldClock) {
+                    self.set_field(None);
+                }
+                self.dirty |= topic::CLOCK | topic::VIEW;
+            }
+            Act::WorldClockRemove(idx) => {
+                self.set(|c| {
+                    if idx < c.home.world_clocks.len() {
+                        c.home.world_clocks.remove(idx);
+                    }
+                });
+                self.dirty |= topic::CLOCK | topic::VIEW;
+            }
+            Act::OpenRecycleBin => {
+                util::open("shell:RecycleBinFolder");
+            }
             Act::Agent(id) => {
                 if self.st.toast.as_ref().is_some_and(|t| t.to == To::Thread(id.clone())) {
                     self.st.toast = None;
@@ -235,6 +301,214 @@ impl App {
                 self.st.notes.clear();
                 self.st.toast = None;
                 self.dirty |= topic::NOTES;
+            }
+            Act::UserNoteNew => {
+                let now = util::now();
+                let id = (now.max(1) as u64) * 1000 + (self.st.user_notes.len() as u64 % 1000);
+                let nb = if self.st.notebook == "__all__" || self.st.notebook == "__trash__" {
+                    "Notes".to_owned()
+                } else {
+                    self.st.notebook.clone()
+                };
+                let note = UserNote { id, notebook: nb, title: String::new(), body: String::new(), updated: now, created: now, pinned: false, trashed: false };
+                save_user_note(&note);
+                self.st.user_notes.insert(0, note);
+                self.st.note_open = Some(id);
+                self.st.note_undo.clear();
+                self.st.note_redo.clear();
+                self.st.drafts.insert(Field::NoteTitle, TextBox::default());
+                self.st.drafts.insert(Field::NoteBody, TextBox::default());
+                self.set_field(Some(Field::NoteTitle));
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::UserNoteOpen(id) => {
+                self.commit_field();
+                if let Some(n) = self.st.user_notes.iter().find(|n| n.id == id).cloned() {
+                    let mut tt = TextBox::default();
+                    tt.text = n.title;
+                    tt.caret = tt.text.chars().count();
+                    tt.anchor = tt.caret;
+                    self.st.drafts.insert(Field::NoteTitle, tt);
+                    let mut tb = TextBox::default();
+                    tb.text = n.body;
+                    tb.caret = tb.text.chars().count();
+                    tb.anchor = tb.caret;
+                    self.st.drafts.insert(Field::NoteBody, tb);
+                    self.st.note_open = Some(id);
+                    self.st.note_undo.clear();
+                    self.st.note_redo.clear();
+                    self.set_field(Some(Field::NoteBody));
+                    self.dirty |= topic::LISTS | topic::VIEW;
+                }
+            }
+            Act::UserNoteClose => {
+                self.commit_field();
+                self.st.note_open = None;
+                self.set_field(None);
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::UserNoteDelete(id) => {
+                let was_trashed = self.st.user_notes.iter().find(|n| n.id == id).is_some_and(|n| n.trashed);
+                if was_trashed {
+                    delete_user_note(id);
+                    self.st.user_notes.retain(|n| n.id != id);
+                    self.say("Deleted permanently", "");
+                } else if let Some(n) = self.st.user_notes.iter_mut().find(|n| n.id == id) {
+                    n.trashed = true;
+                    n.pinned = false;
+                    n.updated = util::now();
+                    save_user_note(n);
+                    let title = n.display_title();
+                    self.say("Moved to Trash", &title);
+                }
+                if self.st.note_open == Some(id) {
+                    self.st.note_open = None;
+                    self.set_field(None);
+                }
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::UserNoteRestore(id) => {
+                if let Some(n) = self.st.user_notes.iter_mut().find(|n| n.id == id) {
+                    n.trashed = false;
+                    n.updated = util::now();
+                    save_user_note(n);
+                    let title = n.display_title();
+                    self.say("Restored", &title);
+                }
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::UserNoteEmptyTrash => {
+                let ids: Vec<u64> = self.st.user_notes.iter().filter(|n| n.trashed).map(|n| n.id).collect();
+                for id in ids {
+                    delete_user_note(id);
+                    if self.st.note_open == Some(id) {
+                        self.st.note_open = None;
+                        self.set_field(None);
+                    }
+                }
+                self.st.user_notes.retain(|n| !n.trashed);
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::UserNotePin(id) => {
+                if let Some(n) = self.st.user_notes.iter_mut().find(|n| n.id == id) {
+                    n.pinned ^= true;
+                    save_user_note(n);
+                }
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::UserNoteCopy(id) => {
+                self.commit_field();
+                if let Some((title, full)) = self.st.user_notes.iter().find(|n| n.id == id).map(|n| {
+                    let t = n.display_title();
+                    let full = if n.body.is_empty() { t.clone() } else { format!("{t}\n{}", n.body) };
+                    (t, full)
+                }) {
+                    let _ = self.copy(&full);
+                    self.say(tr("Copied"), &title);
+                }
+            }
+            Act::SelectNotebook(nb) => {
+                self.commit_field();
+                self.st.notebook = nb;
+                self.st.note_open = None;
+                self.set_field(None);
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::NotebookRename(nb) => {
+                let next = format!("{nb} 2");
+                if !self.st.notebooks.contains(&next) {
+                    if let Some(slot) = self.st.notebooks.iter_mut().find(|x| **x == nb) {
+                        *slot = next.clone();
+                    }
+                    if self.st.notebook == nb {
+                        self.st.notebook = next.clone();
+                    }
+                    for n in &mut self.st.user_notes {
+                        if n.notebook == nb {
+                            n.notebook = next.clone();
+                            save_user_note(n);
+                        }
+                    }
+                    if let Some(col) = self.st.notebook_colors.remove(&nb) {
+                        self.st.notebook_colors.insert(next, col);
+                    }
+                }
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::NotebookDelete(nb) => {
+                if self.st.notebooks.len() > 1 {
+                    self.st.notebooks.retain(|x| *x != nb);
+                    for n in &mut self.st.user_notes {
+                        if n.notebook == nb {
+                            n.notebook = "Notes".to_owned();
+                            save_user_note(n);
+                        }
+                    }
+                    if self.st.notebook == nb {
+                        self.st.notebook = "Notes".to_owned();
+                    }
+                }
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::NotebookColor(nb, idx) => {
+                self.st.notebook_colors.insert(nb, idx);
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::NoteSortNext => {
+                self.st.note_sort = match self.st.note_sort {
+                    NoteSort::Modified => NoteSort::Created,
+                    NoteSort::Created => NoteSort::Title,
+                    NoteSort::Title => NoteSort::Modified,
+                };
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::NotesToggleSidebar => {
+                self.st.notes_sidebar ^= true;
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::NotesToggleFmt => {
+                self.st.notes_fmt_open ^= true;
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::NoteFormat(fmt) => {
+                self.apply_note_format(fmt);
+            }
+            Act::NewNotebook => {
+                let n = self.st.notebooks.len() + 1;
+                let nb = format!("Notebook {n}");
+                self.st.notebooks.push(nb.clone());
+                self.st.notebook = nb;
+                self.st.note_open = None;
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::NoteChecklist => {
+                let mut tb = self.st.drafts.get(&Field::NoteBody).cloned().unwrap_or_default();
+                if !tb.text.is_empty() && !tb.text.ends_with('\n') {
+                    tb.text.push('\n');
+                }
+                tb.text += "- [ ] ";
+                tb.caret = tb.text.len();
+                tb.anchor = tb.caret;
+                self.st.drafts.insert(Field::NoteBody, tb);
+                self.set_field(Some(Field::NoteBody));
+                self.commit_field();
+                self.dirty |= topic::EDIT | topic::LISTS | topic::VIEW;
+            }
+            Act::NoteRemind => {
+                self.commit_field();
+                if let Some(id) = self.st.note_open {
+                    if let Some(title) = self.st.user_notes.iter().find(|n| n.id == id).map(|n| n.title.clone()) {
+                        let start = self.st.now + 30 * 60;
+                        self.st.own.push(OwnEvent { title: title.clone(), start });
+                        self.events_changed();
+                        self.say("Reminder set", &title);
+                    }
+                }
+            }
+            Act::AddReminder(title, start) => {
+                self.st.own.push(OwnEvent { title: title.clone(), start });
+                self.events_changed();
+                self.say("Reminder set", &title);
             }
             Act::CopyCode => {
                 if let Some(c) = self.st.code.clone() {
@@ -547,6 +821,75 @@ impl App {
                     self.act(Act::Url(path), at);
                 }
             }
+            Act::GroupApps(a, b) => {
+                let mut created = None;
+                self.set(|c| {
+                    if let Some(id) = b.strip_prefix("group:") {
+                        c.bar.add_to_app_group(id, &a);
+                    } else if let Some(id) = a.strip_prefix("group:") {
+                        c.bar.add_to_app_group(id, &b);
+                    } else {
+                        let id = c.bar.create_app_group("", vec![a.clone(), b.clone()]);
+                        created = Some(id);
+                    }
+                });
+                if let Some(gid) = created {
+                    let gkey = format!("group:{gid}");
+                    if let Some(pos) = self.st.order.iter().position(|o| o == &b || o == &a) {
+                        self.st.order.insert(pos, gkey);
+                    } else {
+                        self.st.order.push(gkey);
+                    }
+                    self.windows();
+                }
+                self.dirty |= topic::APPS;
+            }
+            Act::AddToGroup(gid, app_id) => {
+                self.set(|c| c.bar.add_to_app_group(&gid, &app_id));
+                self.dirty |= topic::APPS;
+            }
+            Act::RemoveFromGroup(gid, app_id) => {
+                let mut dissolved = false;
+                let mut leftover = None;
+                self.set(|c| {
+                    if let Some(g) = c.bar.app_group(&gid) {
+                        if g.apps.len() <= 2 {
+                            leftover = g.apps.iter().find(|a| *a != &app_id).cloned();
+                        }
+                    }
+                    c.bar.remove_from_app_group(&gid, &app_id);
+                    dissolved = c.bar.app_group(&gid).is_none();
+                });
+                if dissolved {
+                    let gkey = format!("group:{gid}");
+                    if let Some(pos) = self.st.order.iter().position(|o| o == &gkey) {
+                        if let Some(rem) = leftover {
+                            self.st.order[pos] = rem;
+                        } else {
+                            self.st.order.remove(pos);
+                        }
+                    }
+                    if matches!(self.panel(), Some(What::AppGroup(cur)) if cur == &gid) {
+                        self.close(false);
+                    }
+                    self.windows();
+                }
+                self.dirty |= topic::APPS | topic::VIEW;
+            }
+            Act::DeleteAppGroup(gid) => {
+                self.set(|c| c.bar.delete_app_group(&gid));
+                let gkey = format!("group:{gid}");
+                self.st.order.retain(|o| o != &gkey);
+                if matches!(self.panel(), Some(What::AppGroup(cur)) if cur == &gid) {
+                    self.close(false);
+                }
+                self.windows();
+                self.dirty |= topic::APPS | topic::VIEW;
+            }
+            Act::SetIslandEdge(island, edge) => {
+                self.set(|c| c.bar.set_island_edge(island, edge));
+                self.dirty |= topic::VIEW;
+            }
             Act::SetFont(name) => {
                 self.set(|c| {
                     c.look.font = name.clone();
@@ -790,7 +1133,20 @@ impl App {
             a.dirty |= topic::EDIT;
         };
         match f {
-            Field::Search | Field::Filter | Field::Clips | Field::TraySearch => {}
+            Field::Search | Field::Filter | Field::Clips | Field::TraySearch | Field::NoteSearch => {}
+            Field::Reminder => {
+                let today = self.st.today();
+                let (title, start) = if let Some(e) = quickadd::parse(&text, today, today) {
+                    (e.title, e.day.at(e.minutes.unwrap_or_else(|| smooth_core::date::minutes(self.st.now) + 15)))
+                } else if !text.trim().is_empty() {
+                    (text.trim().to_owned(), self.st.now + 15 * 60)
+                } else {
+                    return;
+                };
+                self.st.own.push(OwnEvent { title, start });
+                self.events_changed();
+                clear(self);
+            }
             Field::ClipEdit => {
                 if let Some(id) = self.st.clip_edit {
                     let text = self.st.draft(Field::ClipEdit).to_string();
@@ -878,7 +1234,23 @@ impl App {
                     self.say(tr("There is no such file"), &from);
                 }
             }
-            Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::NoteTitle => {
+                self.set_field(Some(Field::NoteBody));
+                if let Some(tb) = self.st.drafts.get_mut(&Field::NoteBody) {
+                    tb.caret = 0;
+                    tb.anchor = 0;
+                }
+                self.dirty |= topic::EDIT;
+            }
+            Field::WorldClock => {
+                if let Some((city, mins)) = parse_world_clock(&self.st.draft(Field::WorldClock)) {
+                    self.set(|c| c.home.world_clocks.push((city, mins)));
+                    self.st.world_clock_add = false;
+                    self.set_field(None);
+                    self.dirty |= topic::CLOCK | topic::VIEW;
+                }
+            }
+            Field::Name | Field::Font | Field::Github | Field::AppGroupName | Field::NoteBody => self.set_field(None),
         }
     }
     /// Fields that hold a setting take effect when they are left.
@@ -886,6 +1258,39 @@ impl App {
         let Some(f) = self.st.field else { return };
         let t = self.st.draft(f).trim().to_string();
         match f {
+            Field::NoteTitle => {
+                if let Some(id) = self.st.note_open {
+                    if let Some(n) = self.st.user_notes.iter_mut().find(|n| n.id == id) {
+                        if n.title != t {
+                            n.title = t;
+                            n.updated = util::now();
+                            save_user_note(n);
+                            self.dirty |= topic::LISTS | topic::VIEW;
+                        }
+                    }
+                }
+            }
+            Field::NoteBody => {
+                if let Some(id) = self.st.note_open {
+                    let body = self.st.draft(Field::NoteBody).to_string();
+                    if let Some(n) = self.st.user_notes.iter_mut().find(|n| n.id == id) {
+                        if n.body != body {
+                            n.body = body;
+                            n.updated = util::now();
+                            save_user_note(n);
+                            self.dirty |= topic::LISTS | topic::VIEW;
+                        }
+                    }
+                }
+            }
+            Field::AppGroupName => {
+                if let Some(What::AppGroup(gid)) = self.panel().cloned() {
+                    if !t.is_empty() {
+                        self.set(|c| c.bar.rename_app_group(&gid, &t));
+                        self.dirty |= topic::APPS | topic::VIEW;
+                    }
+                }
+            }
             Field::Name => self.set(|c| c.general.name = t),
             Field::Font => {
                 if self.st.cfg.look.font != t {
@@ -926,4 +1331,98 @@ impl App {
         let old = self.st.now - 90 * 86400;
         self.st.own.retain(|e| e.start > old);
     }
+
+    pub fn apply_note_format(&mut self, fmt: NoteFmt) {
+        if self.st.note_open.is_none() {
+            return;
+        }
+        let mut tb = self.st.drafts.get(&Field::NoteBody).cloned().unwrap_or_default();
+        match fmt {
+            NoteFmt::Undo => {
+                if let Some(prev) = self.st.note_undo.pop() {
+                    self.st.note_redo.push(tb.text.clone());
+                    tb = TextBox::new(&prev);
+                }
+            }
+            NoteFmt::Redo => {
+                if let Some(next) = self.st.note_redo.pop() {
+                    self.st.note_undo.push(tb.text.clone());
+                    tb = TextBox::new(&next);
+                }
+            }
+            _ => {
+                self.st.note_undo.push(tb.text.clone());
+                self.st.note_redo.clear();
+                let (wrap_l, wrap_r) = match fmt {
+                    NoteFmt::Bold => ("**", "**"),
+                    NoteFmt::Italic => ("*", "*"),
+                    NoteFmt::Underline => ("__", "__"),
+                    NoteFmt::Strike => ("~~", "~~"),
+                    NoteFmt::Code => ("`", "`"),
+                    NoteFmt::H1 => ("# ", ""),
+                    NoteFmt::H2 => ("## ", ""),
+                    NoteFmt::Bullet => ("• ", ""),
+                    NoteFmt::Numbered => ("1. ", ""),
+                    NoteFmt::Undo | NoteFmt::Redo => ("", ""),
+                };
+                if wrap_r.is_empty() {
+                    // Line prefix at current line start.
+                    let chars: Vec<char> = tb.text.chars().collect();
+                    let mut line_start = tb.caret.min(chars.len());
+                    while line_start > 0 && chars[line_start - 1] != '\n' {
+                        line_start -= 1;
+                    }
+                    let mut next = String::new();
+                    next.extend(&chars[..line_start]);
+                    next.push_str(wrap_l);
+                    next.extend(&chars[line_start..]);
+                    let shift = wrap_l.chars().count();
+                    let new_caret = tb.caret + shift;
+                    tb.text = next;
+                    tb.caret = new_caret;
+                    tb.anchor = new_caret;
+                } else {
+                    let sel = tb.selected();
+                    if sel.is_empty() {
+                        tb.insert(&format!("{wrap_l}{wrap_r}"));
+                        let back = wrap_r.chars().count();
+                        tb.caret = tb.caret.saturating_sub(back);
+                        tb.anchor = tb.caret;
+                    } else {
+                        tb.insert(&format!("{wrap_l}{sel}{wrap_r}"));
+                    }
+                }
+            }
+        }
+        self.st.drafts.insert(Field::NoteBody, tb);
+        self.set_field(Some(Field::NoteBody));
+        self.commit_field();
+        self.dirty |= topic::LISTS | topic::EDIT;
+    }
+}
+
+fn parse_world_clock(raw: &str) -> Option<(String, i32)> {
+    let s = raw.trim();
+    let (city_part, off_part) = s.rsplit_once(char::is_whitespace)?;
+    let city = city_part.trim();
+    if city.is_empty() {
+        return None;
+    }
+    let off = off_part.trim().trim_start_matches("UTC").trim_start_matches("utc");
+    let (sign, rest) = if let Some(r) = off.strip_prefix('+') {
+        (1, r)
+    } else if let Some(r) = off.strip_prefix('-') {
+        (-1, r)
+    } else {
+        (1, off)
+    };
+    let (h, m) = if let Some((hs, ms)) = rest.split_once(':') {
+        (hs.parse::<i32>().ok()?, ms.parse::<i32>().ok()?)
+    } else {
+        (rest.parse::<i32>().ok()?, 0)
+    };
+    if !(0..=14).contains(&h) || !(0..=59).contains(&m) {
+        return None;
+    }
+    Some((city.to_owned(), sign * (h * 60 + m)))
 }

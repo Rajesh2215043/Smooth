@@ -119,6 +119,14 @@ impl TextBox {
         let clean: String = clean.chars().take(MOST.saturating_sub(self.len() - (b - a))).collect();
         self.replace(a, b, &clean);
     }
+    /// Insert text while preserving `\n` line breaks (for multi-line editors like Notes).
+    pub fn insert_multiline(&mut self, s: &str) {
+        let clean: String = s.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|&c| c == '\n' || !c.is_control()).collect();
+        let (a, b) = self.selection();
+        const MOST: usize = 20_000;
+        let clean: String = clean.chars().take(MOST.saturating_sub(self.len() - (b - a))).collect();
+        self.replace(a, b, &clean);
+    }
     fn to(&self, m: Move) -> usize {
         let c: Vec<char> = self.text.chars().collect();
         let mut i = self.caret;
@@ -246,5 +254,12 @@ mod tests {
         assert_eq!(t.display_text(), "hello ");
         t.set_preedit("", 0);
         assert!(!t.composing());
+    }
+    #[test]
+    fn insert_multiline_preserves_newlines() {
+        let mut t = TextBox::new("hello");
+        t.insert_multiline("\nworld");
+        assert_eq!(t.text, "hello\nworld");
+        assert_eq!(t.caret, 11);
     }
 }

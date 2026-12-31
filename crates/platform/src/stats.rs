@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
@@ -11,6 +12,7 @@ use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::SystemInformation::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::UI::Shell::*;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Disk {
@@ -25,8 +27,13 @@ pub struct Disk {
 pub struct Stats {
     /// 0–1.
     pub cpu: f32,
+    pub cpu_cores: u32,
     pub mem_used: u64,
     pub mem_total: u64,
+    pub gpu_vram_used: u64,
+    pub gpu_vram_total: u64,
+    pub bin_bytes: u64,
+    pub bin_items: u64,
     pub disks: Vec<Disk>,
     /// Bytes per second.
     pub down: f64,
@@ -87,7 +94,22 @@ impl Sampler {
         } else {
             self.drives.clear();
         }
-        Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: list, down, up }
+        let cpu_cores = std::thread::available_parallelism().map_or(0, |n| n.get() as u32);
+        let (gpu_vram_used, gpu_vram_total) = gpu_vram();
+        let (bin_bytes, bin_items) = recycle_bin();
+        Stats {
+            cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 },
+            cpu_cores,
+            mem_used: m.ullTotalPhys - m.ullAvailPhys,
+            mem_total: m.ullTotalPhys,
+            gpu_vram_used,
+            gpu_vram_total,
+            bin_bytes,
+            bin_items,
+            disks: list,
+            down,
+            up,
+        }
     }
 
     /// Partitions of one drive share its activity, as in Task Manager.
@@ -230,6 +252,40 @@ pub fn disks() -> Vec<Disk> {
             (total > 0).then(|| Disk { letter, label: crate::util::text(&b), free, total, busy: 0.0 })
         })
         .collect()
+}
+
+fn gpu_vram() -> (u64, u64) {
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return (0, 0) };
+        let Ok(adapter) = factory.EnumAdapters1(0) else { return (0, 0) };
+        let total = adapter.GetDesc1().map_or(0, |d| d.DedicatedVideoMemory as u64);
+        let used = adapter
+            .cast::<IDXGIAdapter3>()
+            .ok()
+            .and_then(|a| {
+                let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).ok().map(|_| info.CurrentUsage)
+            })
+            .unwrap_or(0);
+        (used, total)
+    }
+}
+
+fn recycle_bin() -> (u64, u64) {
+    unsafe {
+        let mut info = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+        if SHQueryRecycleBinW(None, &mut info).is_ok() {
+            (info.i64Size.max(0) as u64, info.i64NumItems.max(0) as u64)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+pub fn empty_recycle_bin() {
+    unsafe {
+        let _ = SHEmptyRecycleBinW(None, None, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
+    }
 }
 
 #[cfg(test)]

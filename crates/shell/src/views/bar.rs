@@ -132,7 +132,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
     if let Some(whole) = whole(st, i) {
         let a = ui.p.area();
         let s = ui.spot(a, &whole.0, a.h.min(a.w) / 2.0, whole.1);
-        s.alt = Act::Open(What::Menu(Menu::Bar));
+        s.alt = Act::Open(What::Menu(Menu::Bar(Some(i))));
         s.detail = detail(st, i);
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
@@ -141,6 +141,40 @@ pub fn draw(ui: &mut Ui, i: Island) {
             Island::ShowDesktop | Island::Settings => Some(s.label.clone()),
             _ => None,
         };
+    } else if !vertical && ui.p.area().w <= thick + 6.0 {
+        let a = ui.p.area();
+        let (lbl, act) = match i {
+            Island::Status => (tr("Quick settings"), Act::Toggle(What::Quick(Quick::Main))),
+            Island::Apps => (tr("Apps"), Act::Toggle(What::Start)),
+            Island::Tray => (tr("Tray icons"), Act::Toggle(What::Quick(Quick::Tray))),
+            Island::Desktops => ("Desktops", Act::ShowDesktop),
+            Island::Folders => (tr("Favorite folders"), Act::Toggle(What::Start)),
+            _ => ("", Act::None),
+        };
+        let s = ui.spot(a, lbl, a.h / 2.0, act);
+        s.alt = Act::Open(What::Menu(Menu::Bar(Some(i))));
+        s.tip = Some(lbl.to_owned());
+    }
+    if !vertical && ui.p.area().w <= thick + 1.0 && !matches!(i, Island::ShowDesktop | Island::Settings | Island::Ai) {
+        let glyph = match i {
+            Island::Status => g::WIFI[4],
+            Island::Clock => g::CALENDAR,
+            Island::Pill => g::HOME,
+            Island::Apps => g::APPS,
+            Island::Memory => g::MEMORY,
+            Island::Cpu => g::CPU,
+            Island::Disk => g::DISK,
+            Island::Network => g::NETWORK,
+            Island::Github => g::CODE,
+            Island::ScreenTime => g::CLOCK,
+            Island::Wallpaper => g::PICTURE,
+            Island::Tray => g::PIN,
+            Island::Desktops => g::SCREEN,
+            Island::Folders => g::FOLDER,
+            _ => g::APPS,
+        };
+        ui.p.icon(glyph, ui.p.area(), 16.0, c.text);
+        return;
     }
     let pad = if !vertical && st.cfg.look.pill_width >= 80.0 && !matches!(i, Island::Pill | Island::Apps | Island::ShowDesktop | Island::Settings) {
         ((st.cfg.look.pill_width.clamp(80.0, 360.0) - 80.0) * 0.12).round()
@@ -171,6 +205,7 @@ fn detail(st: &State, i: Island) -> String {
             DiskShows::Activity => format!("{}: {}", d.letter, tr("{} active").replace("{}", &percent(d.busy))),
         }),
         Island::Network => format!("{} {}, {} {}", tr("Download"), speed(s.down), tr("Upload"), speed(s.up)),
+        Island::Clock => format!("{}, {}", smooth_core::i18n::long_date(Date::of(st.now)), clock_text(st)),
         Island::Ai => {
             let all: Vec<_> = on_bar(st).map(|(p, w)| format!("{} {}", p.name, percent(st.cfg.ai.shown(w.used / 100.0)))).collect();
             let what = if st.cfg.ai.count == Count::Left && !all.is_empty() { format!("{} ", tr("Left:")) } else { String::new() };
@@ -210,12 +245,13 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Cpu => w("Processor"),
         Island::Disk => w("Disks"),
         Island::Network => w("Network"),
+        Island::Clock => Some(("Date & time".into(), Act::Toggle(What::Clock))),
         Island::Ai => w("AI limits"),
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
         Island::ShowDesktop => Some((super::settings::island_name(i).into(), Act::ShowDesktop)),
-        Island::Settings => Some((tr("Smooth settings").into(), Act::Open(What::Settings(Page::General)))),
+        Island::Settings => Some((tr("Smooth settings").into(), Act::Toggle(What::Settings(Page::General)))),
         Island::Status | Island::Apps | Island::Tray | Island::Desktops | Island::Folders => None,
     }
 }
@@ -383,7 +419,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 });
                 return;
             }
-            if st.cfg.look.pill_width >= 80.0 {
+            if st.cfg.look.pill_width >= 80.0 && st.pill() != Pill::Media {
                 let target = st.cfg.look.pill_width.clamp(80.0, 360.0);
                 let mut probe = Flow { ui: None, sh: f.sh, c: f.c, x: 0.0, h: f.h, vertical: false };
                 pill(&mut probe, st);
@@ -399,7 +435,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Tray => return tray(f, st, ctx),
         Island::Desktops => return desktops(f, st),
         Island::Folders => return folders(f, st),
-        Island::ShowDesktop => return f.add(H, |ui, r| ui.p.icon(g::SCREEN, r, 18.0, c.text)),
+        Island::ShowDesktop => return f.add(bar_height(st), |ui, r| ui.p.icon(g::SCREEN, r, 18.0, c.text)),
         Island::Settings => return f.add(bar_height(st), |ui, r| ui.p.icon(g::SETTINGS, r, 18.0, c.text)),
         Island::Status => {
             if f.vertical {
@@ -412,7 +448,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     let r = rect(4.0, from, f.h - 8.0, f.x - from);
                     if let Some(ui) = &mut f.ui {
                         let s = ui.spot(r, label, 14.0, act);
-                        s.alt = Act::Open(What::Menu(Menu::Bar));
+                        s.alt = Act::Open(What::Menu(Menu::Bar(Some(Island::Status))));
                         s.detail = detail;
                     }
                 };
@@ -429,10 +465,6 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                         }
                     });
                 }
-                let clock_txt = clock_text(st);
-                chunk_v(f, tr("Home"), clock_txt.clone(), Act::Toggle(What::Home), &mut |f| {
-                    f.text(&clock_txt, 11.5, 600, c.text);
-                });
                 f.gap(6.0);
                 return;
             }
@@ -446,7 +478,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 let r = rect(from, 4.0, f.x - from, f.h - 8.0);
                 if let Some(ui) = &mut f.ui {
                     let s = ui.spot(r, label, 16.0, act);
-                    s.alt = Act::Open(What::Menu(Menu::Bar));
+                    s.alt = Act::Open(What::Menu(Menu::Bar(Some(Island::Status))));
                     s.detail = detail;
                 }
             };
@@ -483,15 +515,69 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     }
                 }
             });
-            let clock_txt = clock_text(st);
-            let sample = if st.cfg.general.clock_seconds { clock_with_seconds(st.clock(20 * 60), 88) } else { st.clock(20 * 60) };
-            let now = smooth_core::i18n::long_date(day) + ", " + &clock_txt;
-            chunk(f, tr("Home"), now, Act::Toggle(What::Home), &mut |f| {
-                f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
-                f.gap(7.0);
-                f.sized(&clock_txt, &sample, 13.5, 600, c.text);
-            });
             f.gap(6.0);
+            return;
+        }
+        Island::Clock => {
+            let clock_txt = clock_text(st);
+            if f.vertical {
+                f.gap(8.0);
+                if !st.downloads.is_empty() {
+                    let (rec, tot) = st.downloads.iter().fold((0u64, 0u64), |(r, t), d| (r + d.received, t + d.total));
+                    let frac = if tot > 0 { (rec as f32 / tot as f32).clamp(0.0, 1.0) } else { 0.35 };
+                    f.add(24.0, |ui, r| {
+                        ui.p.ring(r.cx(), r.cy(), 10.0, 2.5, frac, c.accent, c.track);
+                        ui.p.icon(g::DOWNLOAD, r, 10.5, c.accent);
+                    });
+                    f.gap(4.0);
+                } else if let Some(t) = &st.timer {
+                    let left = t.left().as_secs_f32();
+                    f.add(24.0, |ui, r| {
+                        ui.p.ring(r.cx(), r.cy(), 10.0, 2.5, left / t.total.max(1) as f32, c.accent, c.track);
+                        ui.p.icon(if t.focus { g::FOCUS } else { g::TIMER }, r, 10.0, c.dim);
+                    });
+                    f.gap(4.0);
+                }
+                f.text(&clock_txt, 11.5, 600, c.text);
+                f.gap(8.0);
+                return;
+            }
+            let sample = if st.cfg.general.clock_seconds { clock_with_seconds(st.clock(20 * 60), 88) } else { st.clock(20 * 60) };
+            f.gap(12.0);
+            if !st.downloads.is_empty() {
+                let (rec, tot) = st.downloads.iter().fold((0u64, 0u64), |(r, t), d| (r + d.received, t + d.total));
+                let spd: f64 = st.downloads.iter().map(|d| d.speed).sum();
+                let frac = if tot > 0 { (rec as f32 / tot as f32).clamp(0.0, 1.0) } else { 0.35 };
+                f.add(24.0, |ui, r| {
+                    ui.p.ring(r.cx(), r.cy(), 10.5, 2.5, frac, c.accent, c.track);
+                    ui.p.icon(g::DOWNLOAD, r, 11.0, c.accent);
+                });
+                if spd > 0.0 {
+                    f.gap(6.0);
+                    f.text(&format!("{}/s", bytes(spd as u64)), 12.5, 600, c.accent);
+                }
+                f.gap(10.0);
+            } else if let Some(t) = &st.timer {
+                let left = t.left().as_secs_f32();
+                f.add(24.0, |ui, r| {
+                    ui.p.ring(r.cx(), r.cy(), 10.0, 2.5, left / t.total.max(1) as f32, c.accent, c.track);
+                    ui.p.icon(if t.focus { g::FOCUS } else { g::TIMER }, r, 10.0, c.dim);
+                });
+                f.gap(6.0);
+                f.sized(&countdown(left.ceil() as i64), &countdown(t.total), 13.0, 600, c.accent);
+                f.gap(10.0);
+            } else if let Some((start, title)) = st.next_event() {
+                let mins = ((start - st.now) / 60).max(0);
+                f.icon(g::CALENDAR, 13.0, c.accent);
+                f.gap(5.0);
+                let label = if mins > 0 { format!("{title} · {mins}m") } else { title.to_owned() };
+                f.text(&label, 12.5, 500, c.text);
+                f.gap(10.0);
+            }
+            f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
+            f.gap(7.0);
+            f.sized(&clock_txt, &sample, 13.5, 600, c.text);
+            f.gap(12.0);
             return;
         }
         _ => {}
@@ -658,67 +744,128 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
         s.alt = Act::Open(What::Menu(Menu::Power));
         s.pic = Some(START.into());
     });
-    let tasks = st.tasks_on(ctx.monitor);
-    let n = tasks.len().min(ctx.apps);
-    for t in &tasks[..n] {
-        f.add(slot, |ui, r| {
-            let name = st.app_name(&t.id);
-            let on = t.windows.contains(&st.active);
-            let alert = st.alert(t);
-            let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows")) };
-            let s = ui.spot(r.center(38.0, 34.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
-            s.glow = None;
-            s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
-            s.tip = Some(name.clone());
-            s.drag = Some(t.id.clone());
-            s.pic = s.drag.clone();
-            let icon = rect(r.cx() - icon / 2.0, r.cy() - icon / 2.0 - 1.0, icon, icon);
-            let key = st.cfg.bar.icons.get(&t.id).unwrap_or(&t.id);
-            let draw = match ui.st.icon(key) {
-                Some(b) => Drawn::Icon(b, 1.0),
-                None => Drawn::Letter(name),
-            };
-            if st.drag_hover_app.as_deref() == Some(t.id.as_str()) {
-                let p = st.drag_hover_at.map_or(0.0, |at| (at.elapsed().as_secs_f32() / 0.45).clamp(0.0, 1.0));
-                ui.p.ring(r.cx(), r.cy(), 17.0, 2.5, p, c.accent, c.accent.alpha(0.22));
-            }
-            ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, magnify: true });
-            if !t.windows.is_empty() {
-                let col = if alert {
-                    c.warn
-                } else if on {
-                    c.accent
-                } else {
-                    c.faint
-                };
-                match st.cfg.bar.indicator {
-                    smooth_core::config::IndicatorStyle::None => {}
-                    smooth_core::config::IndicatorStyle::Dot => {
-                        let w = if on { 16.0 } else if t.windows.len() > 1 { 9.0 } else { 4.0 };
-                        ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 6.0, w, 3.4), draw: Drawn::Dot(col), magnify: false });
-                    }
-                    smooth_core::config::IndicatorStyle::Pill => {
-                        let w = if on { 22.0 } else { 10.0 };
-                        ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 7.0, w, 4.0), draw: Drawn::Dot(col), magnify: false });
-                    }
-                    smooth_core::config::IndicatorStyle::Underline => {
-                        let w = if on { 26.0 } else { 14.0 };
-                        ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 4.5, w, 2.2), draw: Drawn::Dot(col), magnify: false });
-                    }
-                    smooth_core::config::IndicatorStyle::Glow => {
-                        if on || alert {
-                            ui.p.fill(r.center(36.0, 34.0), 12.0, col.alpha(0.18));
-                        }
-                        let w = if on { 16.0 } else { 6.0 };
-                        ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 6.0, w, 3.4), draw: Drawn::Dot(col), magnify: false });
-                    }
-                }
-            }
-        });
+    enum TrayEntry<'a> {
+        Group(&'a smooth_core::config::AppGroup),
+        App(&'a smooth_core::tasks::Task),
     }
-    if n < tasks.len() {
+    let tasks = st.tasks_on(ctx.monitor);
+    let mut entries: Vec<(usize, TrayEntry<'_>)> = Vec::new();
+    for g in &st.cfg.bar.app_groups {
+        let key = format!("group:{}", g.id);
+        let pos = st.order.iter().position(|o| o == &key).unwrap_or(0);
+        entries.push((pos, TrayEntry::Group(g)));
+    }
+    for t in &tasks {
+        if st.cfg.bar.app_group_for(&t.id).is_none() || !t.windows.is_empty() {
+            let pos = st.order.iter().position(|o| o == &t.id).unwrap_or(usize::MAX);
+            entries.push((pos, TrayEntry::App(t)));
+        }
+    }
+    entries.sort_by_key(|(pos, _)| *pos);
+    let n = entries.len().min(ctx.apps);
+    for (_, entry) in &entries[..n] {
+        match entry {
+            TrayEntry::Group(g) => {
+                f.add(slot, |ui, r| {
+                    let drag_key = format!("group:{}", g.id);
+                    let targeted = st.drag_group_target.as_deref() == Some(drag_key.as_str());
+                    let s = ui.spot(r.center(38.0, 34.0), &g.name, 11.0, Act::Toggle(What::AppGroup(g.id.clone())));
+                    s.glow = None;
+                    s.alt = Act::Open(What::Menu(Menu::AppGroup(g.id.clone())));
+                    s.tip = Some(g.name.clone());
+                    s.drag = Some(drag_key.clone());
+                    s.pic = s.drag.clone();
+                    let box_r = r.center(32.0, 30.0);
+                    let bg = if targeted { c.accent.alpha(0.32) } else { smooth_core::color::Color::BLACK.alpha(0.45) };
+                    let rim = if targeted { c.accent } else { smooth_core::color::Color::WHITE.alpha(0.10) };
+                    let mut items = Vec::with_capacity(4);
+                    for app_id in g.apps.iter().take(4) {
+                        let key = st.cfg.bar.icons.get(app_id).unwrap_or(app_id);
+                        let draw = match ui.st.icon(key) {
+                            Some(b) => Drawn::Icon(b, 1.0),
+                            None => Drawn::Letter(st.app_name(app_id)),
+                        };
+                        items.push(draw);
+                    }
+                    ui.out.sprites.push(Sprite { key: drag_key, r: box_r, draw: Drawn::Folder(bg, rim, items), magnify: true });
+                    let any_open = st.tasks.iter().any(|t| g.apps.iter().any(|a| a == &t.id) && !t.windows.is_empty());
+                    let any_active = st.tasks.iter().any(|t| g.apps.iter().any(|a| a == &t.id) && t.windows.contains(&st.active));
+                    if any_open {
+                        let col = if any_active { c.accent } else { c.faint };
+                        let w = if any_active { 14.0 } else { 5.0 };
+                        ui.out.sprites.push(Sprite { key: format!("gdot:{}", g.id), r: rect(r.cx() - w / 2.0, r.bottom() - 6.0, w, 3.4), draw: Drawn::Dot(col), magnify: false });
+                    }
+                });
+            }
+            TrayEntry::App(t) => {
+                f.add(slot, |ui, r| {
+                    let name = st.app_name(&t.id);
+                    let on = t.windows.contains(&st.active);
+                    let alert = st.alert(t);
+                    let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows")) };
+                    let s = ui.spot(r.center(38.0, 34.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
+                    s.glow = None;
+                    s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
+                    s.tip = Some(name.clone());
+                    s.drag = Some(t.id.clone());
+                    s.pic = s.drag.clone();
+                    let icon = rect(r.cx() - icon / 2.0, r.cy() - icon / 2.0 - 1.0, icon, icon);
+                    let key = st.cfg.bar.icons.get(&t.id).unwrap_or(&t.id);
+                    let draw = match ui.st.icon(key) {
+                        Some(b) => Drawn::Icon(b, 1.0),
+                        None => Drawn::Letter(name),
+                    };
+                    if st.drag_group_target.as_deref() == Some(t.id.as_str()) {
+                        let hr = r.center(36.0, 34.0);
+                        ui.p.fill(hr, 10.0, c.accent.alpha(0.24));
+                        ui.p.stroke(hr, 10.0, 1.5, c.accent);
+                    }
+                    if st.drag_hover_app.as_deref() == Some(t.id.as_str()) {
+                        let p = st.drag_hover_at.map_or(0.0, |at| (at.elapsed().as_secs_f32() / 0.45).clamp(0.0, 1.0));
+                        ui.p.ring(r.cx(), r.cy(), 17.0, 2.5, p, c.accent, c.accent.alpha(0.22));
+                    }
+                    ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, magnify: true });
+                    if !t.windows.is_empty() {
+                        let col = if alert {
+                            c.warn
+                        } else if on {
+                            c.accent
+                        } else {
+                            c.faint
+                        };
+                        match st.cfg.bar.indicator {
+                            smooth_core::config::IndicatorStyle::None => {}
+                            smooth_core::config::IndicatorStyle::Dot => {
+                                let w = if on { 16.0 } else if t.windows.len() > 1 { 9.0 } else { 4.0 };
+                                ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 6.0, w, 3.4), draw: Drawn::Dot(col), magnify: false });
+                            }
+                            smooth_core::config::IndicatorStyle::Pill => {
+                                let w = if on { 22.0 } else { 10.0 };
+                                ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 7.0, w, 4.0), draw: Drawn::Dot(col), magnify: false });
+                            }
+                            smooth_core::config::IndicatorStyle::Underline => {
+                                let w = if on { 26.0 } else { 14.0 };
+                                ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 4.5, w, 2.2), draw: Drawn::Dot(col), magnify: false });
+                            }
+                            smooth_core::config::IndicatorStyle::Glow => {
+                                if on || alert {
+                                    ui.p.fill(r.center(36.0, 34.0), 12.0, col.alpha(0.18));
+                                }
+                                let w = if on { 16.0 } else { 6.0 };
+                                ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 6.0, w, 3.4), draw: Drawn::Dot(col), magnify: false });
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+    if n < entries.len() {
         f.add(SLOT, |ui, r| {
-            let alert = tasks[n..].iter().any(|t| st.alert(t));
+            let alert = entries[n..].iter().any(|(_, e)| match e {
+                TrayEntry::App(t) => st.alert(t),
+                TrayEntry::Group(_) => false,
+            });
             ui.p.icon(g::MORE, r, 16.0, if alert { c.warn } else { c.dim });
             ui.spot(r.center(36.0, 32.0), tr("More apps"), 11.0, Act::Toggle(What::Widget(Island::Apps)));
         });
@@ -762,13 +909,38 @@ fn folders(f: &mut Flow, st: &State) {
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| path.clone());
+        let low = name.to_ascii_lowercase();
+        let open_win = st.wins.iter().find(|w| {
+            let t = w.title.to_ascii_lowercase();
+            let is_explorer = w.exe.to_ascii_lowercase().ends_with("explorer.exe")
+                || w.aumid.eq_ignore_ascii_case("Microsoft.Windows.Explorer");
+            is_explorer && (t == low || t.starts_with(&format!("{low} - ")) || t.starts_with(&format!("{low} and ")))
+        });
         f.add(slot, |ui, r| {
             let q = r.inset(1.0, 2.0);
             let s = ui.spot(q, &name, 12.0, Act::ToggleFolder(path.clone()));
             s.glow = None;
             s.alt = Act::Open(What::Menu(Menu::Folder(path.clone())));
             s.tip = Some(name.clone());
-            ui.picture(&IconRef::File(path.clone()), q.center(icon, icon));
+            s.drag = Some(path.clone());
+            s.pic = s.drag.clone();
+            let icon_r = rect(r.cx() - icon / 2.0, r.cy() - icon / 2.0 - 1.0, icon, icon);
+            let draw = match ui.st.icon(path) {
+                Some(b) => Drawn::Icon(b, 1.0),
+                None => Drawn::Letter(name.clone()),
+            };
+            ui.out.sprites.push(Sprite { key: path.clone(), r: icon_r, draw, magnify: true });
+            if let Some(w) = open_win {
+                let on = w.hwnd == st.active;
+                let col = if on { c.accent } else { c.faint };
+                let dw = if on { 16.0 } else { 5.0 };
+                ui.out.sprites.push(Sprite {
+                    key: format!("fdot:{path}"),
+                    r: rect(r.cx() - dw / 2.0, r.bottom() - 5.5, dw, 3.2),
+                    draw: Drawn::Dot(col),
+                    magnify: false,
+                });
+            }
         });
     }
     f.add(28.0, |ui, r| {
@@ -884,6 +1056,7 @@ fn pill(f: &mut Flow, st: &State) {
         }
         Pill::Media => {
             let Some(t) = &st.track else { return };
+            use smooth_platform::media::Cmd;
             let slide = st.media_slide();
             let dx = slide.map_or(0.0, |(dir, e)| (1.0 - e) * 18.0 * dir as f32);
             f.gap(8.0);
@@ -895,31 +1068,53 @@ fn pill(f: &mut Flow, st: &State) {
                 }
             });
             f.gap(10.0);
-            let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(&t.artist, 11.5, 400, None).0).ceil() + 2.0;
-            let shown = w.clamp(60.0, 210.0);
+            let btn_w = 28.0;
+            let controls = btn_w * 3.0;
+            let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(controls).ceil() + 2.0;
+            let shown = w.clamp(controls, 136.0);
             f.add(shown, |ui, r| {
-                ui.p.clip(r);
+                let split = (r.h * 0.48).round();
+                let top = rect(r.x, r.y, r.w, split);
+                let bottom = rect(r.x, r.y + split - 1.0, r.w, r.h - split + 1.0);
+                ui.p.clip(top);
                 let full = ui.p.measure(&t.title, 13.0, 600);
-                let shifted = rect(r.x + dx, r.y, r.w, r.h);
-                let (title, artist) = if t.artist.is_empty() {
-                    (shifted, None)
-                } else {
-                    (rect(shifted.x, 6.0, shifted.w, 18.0), Some(rect(shifted.x, 23.0, shifted.w, 16.0)))
-                };
+                let shifted = rect(top.x + dx, top.y, top.w, top.h);
                 let style = Ui::style(13.0, 600, c.text, Align::Left);
-                if full > r.w && st.cfg.look.marquee && st.look.animations && slide.is_none() {
-                    ui.out.marquee = Some((title, t.title.clone(), style));
+                if full > top.w && st.cfg.look.marquee && st.look.animations && slide.is_none() {
+                    ui.out.marquee = Some((shifted, t.title.clone(), style));
                 } else {
-                    ui.p.text(&t.title, title, style);
-                }
-                if let Some(a) = artist {
-                    ui.text(&t.artist, a, 11.5, 400, c.dim);
+                    ui.p.text(&t.title, shifted, style);
                 }
                 ui.p.unclip();
+
+                // Centered, enlarged transport controls under the title.
+                let h = bottom.h.max(22.0);
+                let y = bottom.cy() - h / 2.0;
+                let start_x = r.x + ((r.w - controls) * 0.5).max(0.0);
+                let btn = |ui: &mut Ui, x: f32, glyph: char, size: f32, label: &str, col: Color, act: Act| {
+                    let r = rect(x, y, btn_w, h);
+                    ui.p.icon(glyph, r, size, col);
+                    ui.spot(r, label, 8.0, act);
+                };
+                if t.can_prev {
+                    btn(ui, start_x, g::PREV, 14.5, tr("Previous"), c.dim, Act::Media(Cmd::Prev));
+                }
+                btn(
+                    ui,
+                    start_x + btn_w,
+                    if t.playing { g::PAUSE } else { g::PLAY },
+                    15.5,
+                    if t.playing { tr("Pause") } else { tr("Play") },
+                    c.text,
+                    Act::Media(Cmd::Toggle),
+                );
+                if t.can_next {
+                    btn(ui, start_x + btn_w * 2.0, g::NEXT, 14.5, tr("Next"), c.dim, Act::Media(Cmd::Next));
+                }
             });
-            f.gap(14.0);
+            f.gap(10.0);
             f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
-            f.gap(16.0);
+            f.gap(12.0);
         }
         Pill::Timer => {
             let Some(t) = &st.timer else { return };
@@ -1080,6 +1275,14 @@ mod tests {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let st = State::new(Default::default(), look);
         assert!(matches!(whole(&st, Island::ShowDesktop), Some((_, Act::ShowDesktop))));
+    }
+
+    #[test]
+    fn settings_island_toggles_settings() {
+        use super::*;
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let st = State::new(Default::default(), look);
+        assert!(matches!(whole(&st, Island::Settings), Some((_, Act::Toggle(What::Settings(Page::General))))));
     }
 
     #[test]

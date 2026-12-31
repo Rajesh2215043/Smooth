@@ -38,6 +38,8 @@ pub enum Grab {
     Text(Field, Slot),
     /// An app being moved along the bar.
     App(String, isize),
+    /// A favorite folder being reordered inside the Folders pill.
+    Folder(String, isize),
     Island(Island),
     /// A window hanging on the pointer by its picture.
     Window,
@@ -86,15 +88,17 @@ impl App {
     fn at_the_edge(&mut self, n: usize) {
         // What is full screen has the edge to itself: a video has buttons there, and in a game the
         // pointer goes anywhere without being seen.
-        if self.screens[n].side == Side::Here || self.waiting(Tick::Reveal) || self.covered.contains(&self.screens[n].m.id) {
+        let same_edge = matches!(self.screens[n].side, Side::Edge(e, _) if self.reveal_edge(&self.screens[n]) == Some(e));
+        if self.screens[n].side == Side::Here || same_edge || self.waiting(Tick::Reveal) || self.covered.contains(&self.screens[n].m.id) {
             return;
         }
         // While the bar is away, a panel in the middle of the screen hears the pointer too.
         if !self.at_edge(&self.screens[n]) {
             return;
         }
+        let edge = self.reveal_edge(&self.screens[n]).unwrap_or(self.st.cfg.bar.edge);
         let x = self.screens[n].point(self.last.0 - self.screens[n].m.x, 0).0;
-        self.screens[n].touched(&self.st, self.motion, x);
+        self.screens[n].touched(edge, self.motion, x);
         self.after(Tick::Reveal, 30);
     }
     fn moved(&mut self, h: isize, sx: i32, sy: i32) {
@@ -138,6 +142,13 @@ impl App {
                         self.grab = Grab::App(key, h);
                         self.drag_app(n, x);
                     }
+                    (Slot::Bar(Island::Folders), Some(path)) if far > APP_DRAG => {
+                        let place = *place;
+                        self.hide_tip();
+                        self.feel(n, Slot::Bar(Island::Folders), place, None);
+                        self.grab = Grab::Folder(path, h);
+                        self.drag_folder(n, x, y);
+                    }
                     (Slot::Bar(i), None) if far > ISLAND_DRAG && self.shown.panel.is_none() => {
                         let i = *i;
                         let place = *place;
@@ -169,9 +180,10 @@ impl App {
             }
             Grab::Text(f, slot) => {
                 let (f, slot) = (*f, *slot);
-                self.place_caret(n, slot, f, x, true);
+                self.place_caret(n, slot, f, x, y, true);
             }
             Grab::App(..) => self.drag_app(n, x),
+            Grab::Folder(..) => self.drag_folder(n, x, y),
             Grab::Island(i) => {
                 let i = *i;
                 self.drag_island(n, i, x, y);
@@ -226,10 +238,13 @@ impl App {
         let win = self.screens[n].input;
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).filter(|(s, _)| self.shown.menu.is_none() || *s == Slot::Menu).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
-        let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
+        let mag_island = match hit {
+            Some((_, Slot::Bar(i @ (Island::Apps | Island::Folders)), _)) => Some(i),
+            _ => None,
+        };
         if hit == self.hover {
-            if let (true, Some((x, _))) = (over_apps, at) {
-                self.screens[n].lens_to(x);
+            if let (Some(i), Some((x, _))) = (mag_island, at) {
+                self.screens[n].lens_to(i, x);
             }
             return;
         }
@@ -241,8 +256,8 @@ impl App {
                 if let Slot::Bar(i) = slot {
                     self.screens[k].lift(&self.st, i, false, self.motion);
                 }
-                if slot == Slot::Bar(Island::Apps) {
-                    self.screens[k].magnify(None, self.motion);
+                if let Slot::Bar(i @ (Island::Apps | Island::Folders)) = slot {
+                    self.screens[k].magnify(i, None, self.motion);
                 }
             }
         }
@@ -254,8 +269,12 @@ impl App {
                     self.screens[n].lift(&self.st, i, true, self.motion);
                 }
             }
-            if over_apps && matches!(hs, smooth_core::config::HoverStyle::Wave | smooth_core::config::HoverStyle::Magnetic) && !matches!(was, Some((w, Slot::Bar(Island::Apps), _)) if w == win) {
-                self.screens[n].magnify(at.map(|a| a.0), self.motion);
+            if let Some(i) = mag_island {
+                if matches!(hs, smooth_core::config::HoverStyle::Wave | smooth_core::config::HoverStyle::Magnetic)
+                    && !matches!(was, Some((w, Slot::Bar(wi), _)) if w == win && wi == i)
+                {
+                    self.screens[n].magnify(i, at.map(|a| a.0), self.motion);
+                }
             }
         }
         let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
@@ -360,7 +379,8 @@ impl App {
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
             // On an empty part of the bar the right button still means the bar's menu.
             if self.is_island(n, slot) && button == Button::Right {
-                self.open_menu(What::Menu(Menu::Bar), self.screens[n].m.id, x, y);
+                let island = match slot { Slot::Bar(i) => Some(i), _ => None };
+                self.open_menu(What::Menu(Menu::Bar(island)), self.screens[n].m.id, x, y);
             } else if button == Button::Left && slot != Slot::Sheet && matches!(self.panel(), Some(What::Settings(_))) {
                 self.close(true);
             } else {
@@ -390,7 +410,7 @@ impl App {
             }
             (Act::Field(f), Button::Left) => {
                 self.set_field(Some(*f));
-                self.place_caret(n, slot, *f, x, win::held(VK_SHIFT));
+                self.place_caret(n, slot, *f, x, y, win::held(VK_SHIFT));
                 Grab::Text(*f, slot)
             }
             _ => {
@@ -455,7 +475,10 @@ impl App {
                             self.dirty |= topic::SEARCH;
                         }
                         let act = match (&spot.alt, slot) {
-                            (Act::None, _) if self.is_island(n, slot) => Act::Open(What::Menu(Menu::Bar)),
+                            (Act::None, _) if self.is_island(n, slot) => {
+                                let island = match slot { Slot::Bar(i) => Some(i), _ => None };
+                                Act::Open(What::Menu(Menu::Bar(island)))
+                            }
                             (Act::TrayMenu(i), _) if win::held(VK_SHIFT) => {
                                 let Some(icon) = self.st.tray.get(*i) else { return };
                                 let pid = smooth_platform::tray::owner_pid(icon);
@@ -480,6 +503,10 @@ impl App {
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, _) => self.drop_app(n, &id),
+            Grab::Folder(..) => {
+                let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Folders), |_, s| s.page.held = None);
+                self.dirty |= topic::ICONS | topic::VIEW;
+            }
             Grab::Island(..) => {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
@@ -507,6 +534,12 @@ impl App {
                 if let Some(n) = self.index(win) {
                     self.drop_app(n, &id);
                 }
+            }
+            Grab::Folder(_, win) => {
+                if let Some(n) = self.index(win) {
+                    let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Folders), |_, s| s.page.held = None);
+                }
+                self.dirty |= topic::ICONS | topic::VIEW;
             }
             Grab::Island(..) => {
                 self.shown.held = None;
@@ -598,9 +631,21 @@ impl App {
             s.page.held = Some(id.clone());
             s.page.carry(&id, x - s.rect.x, scale)
         });
-        // The others make room.
+        // The others make room, or highlight as a folder drop target if hovering right over one.
         let Some(s) = self.screens[n].surface(Slot::Bar(Island::Apps)) else { return };
         let centres: Vec<(String, f32)> = s.page.out.spots.iter().filter_map(|p| Some((p.drag.clone()?, p.r.cx() + s.rect.x))).collect();
+        let hover_target = if !id.starts_with("group:") {
+            centres.iter().find(|c| c.0 != id && (x - c.1).abs() < 11.0).map(|c| c.0.clone())
+        } else {
+            None
+        };
+        if hover_target != self.st.drag_group_target {
+            self.st.drag_group_target = hover_target.clone();
+            self.dirty |= topic::APPS;
+        }
+        if hover_target.is_some() {
+            return;
+        }
         let Some(from) = centres.iter().position(|c| c.0 == id) else { return };
         let to = drop_index(&centres.iter().map(|c| c.1).collect::<Vec<_>>(), from, x);
         if to != from {
@@ -611,12 +656,59 @@ impl App {
             }
         }
     }
-    fn drop_app(&mut self, n: usize, _id: &str) {
+    fn drop_app(&mut self, n: usize, id: &str) {
         let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Apps), |_, s| s.page.held = None);
         self.dirty |= topic::APPS;
-        let pins: Vec<String> = self.st.order.iter().filter(|o| self.st.pins().contains(o)).cloned().collect();
+        if let Some(target) = self.st.drag_group_target.take() {
+            if !id.starts_with("group:") && target != id {
+                let at = At {
+                    monitor: self.screens[n].m.id,
+                    slot: Slot::Bar(Island::Apps),
+                    from: smooth_core::Rect::default(),
+                    x: 0.0,
+                    y: 0.0,
+                };
+                self.act(Act::GroupApps(id.to_owned(), target), at);
+                return;
+            }
+        }
+        let pins: Vec<String> = self.st.order.iter().filter(|o| self.st.pins().contains(o) || o.starts_with("group:")).cloned().collect();
         if pins != self.st.pins() {
             self.set(|c| c.bar.pins = Some(pins));
+        }
+    }
+    fn drag_folder(&mut self, n: usize, x: f32, y: f32) {
+        let Grab::Folder(path, _) = &self.grab else { return };
+        let path = path.clone();
+        let scale = self.screens[n].scale;
+        let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Folders), |_, s| {
+            s.page.held = Some(path.clone());
+            s.page.carry(&path, x - s.rect.x, scale)
+        });
+        let vertical = self.st.cfg.bar.edge.vertical();
+        let pos = if vertical { y } else { x };
+        let Some(s) = self.screens[n].surface(Slot::Bar(Island::Folders)) else { return };
+        let centres: Vec<(String, f32)> = s
+            .page
+            .out
+            .spots
+            .iter()
+            .filter_map(|p| {
+                let d = p.drag.clone()?;
+                let c = if vertical { p.r.cy() + s.rect.y } else { p.r.cx() + s.rect.x };
+                Some((d, c))
+            })
+            .collect();
+        let Some(from) = centres.iter().position(|c| c.0 == path) else { return };
+        let to = drop_index(&centres.iter().map(|c| c.1).collect::<Vec<_>>(), from, pos);
+        if to != from {
+            let target = centres[to].0.clone();
+            self.set(|c| {
+                if let (Some(a), Some(b)) = (c.bar.folders.iter().position(|f| f == &path), c.bar.folders.iter().position(|f| f == &target)) {
+                    move_item(&mut c.bar.folders, a, b);
+                }
+            });
+            self.dirty |= topic::ICONS | topic::VIEW;
         }
     }
     fn drag_island(&mut self, n: usize, i: Island, x: f32, y: f32) {
@@ -714,20 +806,44 @@ impl App {
         }
         self.dirty |= topic::EDIT;
     }
-    fn place_caret(&mut self, n: usize, slot: Slot, f: Field, x: f32, select: bool) {
+    fn place_caret(&mut self, n: usize, slot: Slot, f: Field, x: f32, y: f32, select: bool) {
         if self.composing() {
             self.cancel_ime();
         }
-        let Some((left, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (r.x + s.rect.x, q))) else { return };
+        let Some((edit_r, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (r.offset(s.rect.x, s.rect.y), q))) else { return };
         let sh = self.gfx.shared.clone();
         let Some(t) = self.st.drafts.get_mut(&f) else { return };
         let shown = if f == Field::WifiPassword { "•".repeat(t.len()) } else { t.text.clone() };
-        t.place(sh.char_at(&shown, size, 400, x - left), select);
+        if f == Field::NoteBody {
+            let lines = crate::views::home::wrap_note_lines(&sh, &shown, size, edit_r.w - 4.0);
+            let li = (((y - edit_r.y) / crate::views::home::NOTE_LINE_H).floor().max(0.0) as usize).min(lines.len().saturating_sub(1));
+            let (s_idx, _, ref line_str) = lines[li];
+            let pos = s_idx + sh.char_at(line_str, size, 400, x - edit_r.x);
+            t.place(pos, select);
+        } else {
+            t.place(sh.char_at(&shown, size, 400, x - edit_r.x), select);
+        }
         self.dirty |= topic::EDIT;
     }
     /// Typing into a field; `true` when it changed the text.
     fn edit_key(&mut self, f: Field, k: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+        if f == Field::NoteBody && k == VK_Z && ctrl {
+            self.apply_note_format(if shift { NoteFmt::Redo } else { NoteFmt::Undo });
+            return false;
+        }
         let host = self.link_host();
+        if f == Field::NoteBody && k == VK_BACK {
+            let empty_at_zero = self.st.drafts.get(&f).is_some_and(|t| t.text.is_empty() && t.caret == 0 && t.anchor == 0);
+            if empty_at_zero {
+                self.set_field(Some(Field::NoteTitle));
+                if let Some(tt) = self.st.drafts.get_mut(&Field::NoteTitle) {
+                    tt.caret = tt.len();
+                    tt.anchor = tt.caret;
+                }
+                self.dirty |= topic::EDIT;
+                return false;
+            }
+        }
         let t = self.st.drafts.entry(f).or_default();
         let before = t.text.clone();
         match k {
@@ -750,13 +866,22 @@ impl App {
             }
             VK_V if ctrl => {
                 if let Some(clipboard::Clip::Text(s)) = clipboard::read(host) {
-                    t.insert(&s);
+                    if f == Field::NoteBody {
+                        t.insert_multiline(&s);
+                    } else {
+                        t.insert(&s);
+                    }
                 }
             }
             _ => return false,
         }
+        let changed = self.st.drafts[&f].text != before;
+        if changed && f == Field::NoteBody {
+            self.st.note_undo.push(before);
+            self.st.note_redo.clear();
+        }
         self.dirty |= topic::EDIT;
-        self.st.drafts[&f].text != before
+        changed
     }
     pub fn ime(&mut self, ime: win::Ime) {
         if self.shown.menu.is_some() {
@@ -801,6 +926,12 @@ impl App {
         }
         let Some(f) = self.st.field else { return };
         self.show_focus(None);
+        if f == Field::NoteBody {
+            if let Some(prev) = self.st.drafts.get(&f).map(|t| t.text.clone()) {
+                self.st.note_undo.push(prev);
+                self.st.note_redo.clear();
+            }
+        }
         self.st.drafts.entry(f).or_default().insert(c.encode_utf8(&mut [0; 4]));
         self.dirty |= topic::EDIT;
         self.edited(f);
@@ -825,6 +956,7 @@ impl App {
                     });
                 }
             }
+            Field::NoteTitle | Field::NoteBody => self.commit_field(),
             _ => {}
         }
     }
@@ -872,6 +1004,42 @@ impl App {
                 }
                 return;
             }
+            VK_RETURN if self.st.field == Some(Field::NoteBody) && !ctrl => {
+                let tb = self.st.drafts.entry(Field::NoteBody).or_default();
+                self.st.note_undo.push(tb.text.clone());
+                self.st.note_redo.clear();
+                let chars: Vec<char> = tb.text.chars().collect();
+                let pos = tb.caret.min(chars.len());
+                let mut ls = pos;
+                while ls > 0 && chars[ls - 1] != '\n' {
+                    ls -= 1;
+                }
+                let line_so_far: String = chars[ls..pos].iter().collect();
+                let numbered_next = line_so_far
+                    .split_once(". ")
+                    .filter(|(num_s, _)| !num_s.is_empty() && num_s.chars().all(|ch| ch.is_ascii_digit()))
+                    .and_then(|(num_s, rest)| Some((num_s.parse::<usize>().ok()?, rest.is_empty())));
+                if line_so_far == "- [ ] " || line_so_far == "- [x] " || line_so_far == "- " || line_so_far == "• " || numbered_next.is_some_and(|(_, empty)| empty) {
+                    let rest: String = chars[pos..].iter().collect();
+                    let prefix: String = chars[..ls].iter().collect();
+                    tb.text = format!("{prefix}{rest}");
+                    tb.caret = ls;
+                    tb.anchor = ls;
+                } else if line_so_far.starts_with("- [ ] ") || line_so_far.starts_with("- [x] ") {
+                    tb.insert_multiline("\n- [ ] ");
+                } else if line_so_far.starts_with("• ") {
+                    tb.insert_multiline("\n• ");
+                } else if line_so_far.starts_with("- ") {
+                    tb.insert_multiline("\n- ");
+                } else if let Some((num, false)) = numbered_next {
+                    tb.insert_multiline(&format!("\n{}. ", num + 1));
+                } else {
+                    tb.insert_multiline("\n");
+                }
+                self.commit_field();
+                self.dirty |= topic::EDIT;
+                return;
+            }
             VK_RETURN if self.focus.is_none() => {
                 if searching {
                     let hit = self.st.results.get(self.st.selected).cloned();
@@ -897,6 +1065,32 @@ impl App {
         if let (Some(f), None) = (self.st.field, self.focus) {
             if self.edit_key(f, k, ctrl, shift) {
                 self.edited(f);
+            }
+            if f == Field::NoteBody && matches!(k, VK_UP | VK_DOWN) {
+                if let Some((n, slot)) = self.front() {
+                    if let Some((edit_r, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f)) {
+                        let sh = self.gfx.shared.clone();
+                        let t = self.st.drafts.entry(f).or_default();
+                        let lines = crate::views::home::wrap_note_lines(&sh, &t.text, size, edit_r.w - 4.0);
+                        let mut cur_li = 0usize;
+                        let mut cur_x = 0.0f32;
+                        for (li, (s_idx, e_idx, line_str)) in lines.iter().enumerate() {
+                            if t.caret >= *s_idx && t.caret <= *e_idx {
+                                cur_li = li;
+                                let prefix: String = line_str.chars().take(t.caret - *s_idx).collect();
+                                cur_x = sh.measure(&prefix, size, 400, None).0;
+                                break;
+                            }
+                        }
+                        let next_li = if k == VK_UP { cur_li.saturating_sub(1) } else { (cur_li + 1).min(lines.len().saturating_sub(1)) };
+                        if next_li != cur_li {
+                            let (s_idx, _, ref line_str) = lines[next_li];
+                            t.place(s_idx + sh.char_at(line_str, size, 400, cur_x), shift);
+                            self.dirty |= topic::EDIT;
+                        }
+                        return;
+                    }
+                }
             }
             if !matches!(k, VK_UP | VK_DOWN) {
                 return;
@@ -1092,16 +1286,7 @@ impl App {
             Key::Clips => toggle(self, What::Clips, false),
             Key::Sound => toggle(self, What::Quick(Quick::Sound), false),
             Key::Quick => toggle(self, What::Quick(Quick::Main), false),
-            Key::Notifications => {
-                if self.panel() == Some(&What::Home) && self.st.tab != Tab::Notes {
-                    self.set_field(None);
-                    self.st.tab = Tab::Notes;
-                    self.open(What::Home, Some(self.here()), None);
-                } else {
-                    self.st.tab = Tab::Notes;
-                    toggle(self, What::Home, false);
-                }
-            }
+            Key::Notifications => toggle(self, What::Notifications, false),
             Key::Tray => {
                 self.open(What::Quick(Quick::Main), Some(self.here()), None);
                 // The icons only have places once Quick settings has been painted.

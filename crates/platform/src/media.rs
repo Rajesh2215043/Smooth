@@ -3,7 +3,7 @@ use crate::image::{self, Pixels};
 use crate::Post;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::*;
@@ -197,16 +197,122 @@ impl Drop for Watch {
     }
 }
 
+#[derive(Default, PartialEq, Debug)]
+struct News {
+    sessions: bool,
+    song: bool,
+    players: bool,
+}
+impl News {
+    fn note(&mut self, c: Cmd) -> Option<Cmd> {
+        match c {
+            Cmd::Sessions => self.sessions = true,
+            Cmd::Song => self.song = true,
+            Cmd::Players => self.players = true,
+            Cmd::Changed => {}
+            other => return Some(other),
+        }
+        None
+    }
+}
+
+fn gather(first: Cmd, rx: &std::sync::mpsc::Receiver<Cmd>) -> (News, Option<Cmd>) {
+    let mut n = News::default();
+    if let Some(w) = n.note(first) {
+        return (n, Some(w));
+    }
+    while let Ok(c) = rx.try_recv() {
+        if let Some(w) = n.note(c) {
+            return (n, Some(w));
+        }
+    }
+    (n, None)
+}
+
 fn unix_now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// Returns the track and the timeline's LastUpdatedTime (Unix seconds).
+/// Rejects a stale timeline that a player carries over from the previous song.
+#[derive(Default)]
+struct Timeline {
+    title: String,
+    end: f64,
+    pos: f64,
+    stale: bool,
+    /// The stale duration is the previous song's length; advancing its position
+    /// does not make that length belong to the new song.
+    held: bool,
+    /// When the duration changed under the same title, so a new song may have
+    /// published its timeline just before its title.
+    end_changed_at: Option<Instant>,
+}
+
+impl Timeline {
+    /// Durations come from 100ns ticks, so even a small change means new data.
+    const SAME_END: f64 = 0.01;
+
+    fn fix(&mut self, t: &mut Track, raw: f64) {
+        let end = t.duration;
+        let title = t.title.clone();
+        let invalid = end > 0.0 && (raw > end + 1.0 || (t.playing && t.position > end + 2.0));
+        let new_song = !self.title.is_empty() && self.title != title;
+        let same_end = end > 0.0 && self.end > 0.0 && (end - self.end).abs() <= Self::SAME_END;
+        let recent_end = self.end_changed_at.is_some_and(|at| at.elapsed() <= Duration::from_secs(5));
+        let moved = (self.pos > 2.0 && (raw - self.pos).abs() <= 3.0) || (self.end > 2.0 && (raw - self.end).abs() <= 3.0);
+        // Keep the previous song's duration hidden: on a title change the same
+        // duration is stale, even if the player reset the position to 0:00.
+        let reused = new_song && (invalid || (!recent_end && (same_end || moved)));
+        let changed = (end - self.end).abs() > Self::SAME_END || (raw - self.pos).abs() > 1.0;
+
+        if new_song {
+            self.title = title;
+            self.stale = reused;
+            self.held = reused && same_end && !invalid;
+            self.end_changed_at = None;
+        } else {
+            let first = self.title.is_empty();
+            if invalid {
+                self.stale = true;
+                self.held = false;
+            } else if self.stale && changed && !(self.held && (end - self.end).abs() <= Self::SAME_END) {
+                self.stale = false;
+                self.held = false;
+            }
+            if first {
+                self.title = title;
+            } else if (end - self.end).abs() > Self::SAME_END {
+                self.end_changed_at = Some(Instant::now());
+            }
+        }
+        if invalid {
+            self.stale = true;
+            self.held = false;
+        }
+        self.end = end;
+        self.pos = raw;
+
+        if self.stale || is_bitchord(&t.app) {
+            t.duration = 0.0;
+            t.position = 0.0;
+            t.can_seek = false;
+        }
+    }
+}
+
+fn is_bitchord(app: &str) -> bool {
+    app.to_ascii_lowercase().contains("bitchord")
+}
+
 fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usize) -> Result<(Track, f64)> {
     let i = s.GetPlaybackInfo()?;
     let c = i.Controls()?;
     let t = s.GetTimelineProperties()?;
-    let playing = i.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+    let status = i.PlaybackStatus()?;
+    if status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed {
+        return Err(windows::core::Error::empty());
+    }
+    let playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
     let start_ticks = t.StartTime()?.Duration;
     let end_ticks = t.EndTime()?.Duration;
     let pos_ticks = t.Position()?.Duration;
@@ -215,92 +321,24 @@ fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usiz
     // The position is as old as its timestamp says, unless the player left LastUpdatedTime stale.
     let stamp = t.LastUpdatedTime()?.UniversalTime as f64 / TICKS - 11_644_473_600.0;
     let raw_age = if playing && stamp > 1e9 { (unix_now() - stamp).clamp(0.0, 6.0 * 3600.0) } else { 0.0 };
-    // Ignore stale LastUpdatedTime when the player reports the track near 0:00 or when age alone hits the end.
-    let stale_near_start = raw_pos < 2.0 && raw_age > 15.0;
-    let hits_end = end > 0.0 && raw_pos < end - 2.0 && raw_pos + raw_age >= end - 1.0;
-    let age = if stale_near_start || hits_end { 0.0 } else { raw_age };
-    let track = Track {
-        app: s.SourceAppUserModelId()?.to_string(),
-        title: song.0.clone(),
-        artist: song.1.clone(),
-        cover: song.2.clone(),
-        playing,
-        position: raw_pos + age,
-        duration: end,
-        at: Instant::now(),
-        can_next: c.IsNextEnabled()?,
-        can_prev: c.IsPreviousEnabled()?,
-        can_seek: c.IsPlaybackPositionEnabled()? && end > 0.0,
-        sources,
-    };
-    Ok((track, stamp))
-}
-
-/// Decides whether the timeline belongs to the song whose title we are showing.
-#[derive(Default)]
-struct Timeline {
-    title: String,
-    /// Last non-zero length seen, and when it last changed.
-    end: f64,
-    end_changed: Option<Instant>,
-    /// The previous song's length, while the player still reports it.
-    stale_end: Option<f64>,
-    since: Option<Instant>,
-    since_unix: f64,
-    /// Our own elapsed time for the current song, used while the timeline is stale.
-    elapsed: f64,
-    ticked: Option<Instant>,
-    was_playing: bool,
-}
-
-impl Timeline {
-    fn age(&self) -> f64 {
-        self.since.map_or(f64::MAX, |s| s.elapsed().as_secs_f64())
-    }
-
-    fn fix(&mut self, t: &mut Track, stamp: f64) {
-        let now = Instant::now();
-        if self.was_playing {
-            self.elapsed += self.ticked.map_or(0.0, |at| now.duration_since(at).as_secs_f64());
-        }
-        self.ticked = Some(now);
-        self.was_playing = t.playing;
-
-        if t.duration > 0.0 && (t.duration - self.end).abs() > 0.5 {
-            self.end = t.duration;
-            self.end_changed = Some(now);
-        }
-
-        // Title only: a later change to the artist text must not hide the length.
-        let new_song = self.title != t.title;
-        if new_song {
-            let had_previous = !self.title.is_empty();
-            // Some transitions deliver the new timeline before the new title.
-            let already_new = self.end_changed.is_some_and(|at| at.elapsed().as_secs_f64() < 3.0);
-            self.stale_end = (had_previous && !already_new && self.end > 0.0).then_some(self.end);
-            self.since = Some(now);
-            self.since_unix = unix_now();
-            self.elapsed = 0.0;
-        }
-        self.title = t.title.clone();
-
-        if let Some(old) = self.stale_end {
-            let other_length = t.duration > 0.0 && (t.duration - old).abs() > 0.5;
-            // Two songs of equal length: accept a fresh stamp with a plausible position.
-            let republished = t.duration > 0.0 && stamp > self.since_unix + 1.0 && t.position <= self.age() + 3.0;
-            // Don't hide it for good: after 5s, accept any timeline that isn't stuck at the end.
-            let waited = self.age() > 5.0 && t.position < t.duration - 2.0;
-            if other_length || republished || waited {
-                self.stale_end = None;
-            } else {
-                // Unknown is better than the previous song's numbers.
-                t.duration = 0.0;
-                t.position = self.elapsed;
-                t.at = now;
-                t.can_seek = false;
-            }
-        }
-    }
+    let age = if end > 0.0 && raw_pos < end - 2.0 && raw_pos + raw_age >= end - 1.0 { 0.0 } else { raw_age };
+    Ok((
+        Track {
+            app: s.SourceAppUserModelId()?.to_string(),
+            title: song.0.clone(),
+            artist: song.1.clone(),
+            cover: song.2.clone(),
+            playing,
+            position: raw_pos + age,
+            duration: end,
+            at: Instant::now(),
+            can_next: c.IsNextEnabled()?,
+            can_prev: c.IsPreviousEnabled()?,
+            can_seek: c.IsPlaybackPositionEnabled()? && end > 0.0,
+            sources,
+        },
+        raw_pos,
+    ))
 }
 
 pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Sender<Cmd> {
@@ -322,30 +360,35 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         let mut picked: Option<String> = None;
         let mut song = (String::new(), String::new(), None);
         let mut timeline = Timeline::default();
+        let mut song_at = Instant::now();
+        let mut again = false;
         let mut last: Option<Track> = None;
-        let mut cmd = Cmd::Sessions;
+        let (mut news, mut wish) = (News { sessions: true, ..Default::default() }, None);
         let mut transports = Vec::new();
         let mut players = Vec::new();
         let mut sequence = 0;
         let mut all: Vec<Session> = vec![];
         loop {
-            if cmd == Cmd::Sessions {
+            if news.sessions {
                 all = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
-                // A stale preview click must never control a replacement session.
+                let mut old = std::mem::take(&mut transports);
                 transports = all
                     .iter()
-                    .filter_map(|s| {
-                        sequence += 1;
-                        Transport::new(sequence, s.clone(), &own).ok()
+                    .filter_map(|s| match old.iter().position(|t: &Transport| t.session == *s) {
+                        Some(i) => Some(old.swap_remove(i)),
+                        None => {
+                            sequence += 1;
+                            Transport::new(sequence, s.clone(), &own).ok()
+                        }
                     })
                     .collect();
             }
-            if let Cmd::Preview(key, button) = cmd {
+            if let Some(Cmd::Preview(key, button)) = wish {
                 if let Some(p) = transports.iter().find(|p| p.key == key) {
                     let _ = p.press(button);
                 }
             }
-            if matches!(cmd, Cmd::Sessions | Cmd::Players) {
+            if news.sessions || news.players {
                 let next: Vec<_> = transports.iter().filter_map(|p| p.state().ok()).collect();
                 if players != next {
                     players = next;
@@ -353,59 +396,57 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 }
             }
             let name = |s: &Session| s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-            if cmd == Cmd::Other && all.len() > 1 {
+            let turn = wish == Some(Cmd::Other) && all.len() > 1;
+            if turn {
                 let at = watch.as_ref().and_then(|w| all.iter().position(|s| name(s) == name(&w.session))).unwrap_or(0);
                 picked = Some(name(&all[(at + 1) % all.len()]));
             }
-            if matches!(cmd, Cmd::Sessions | Cmd::Other) || watch.is_none() {
-                let chosen = picked.as_ref().and_then(|p| all.iter().find(|s| name(s) == *p).cloned()).or_else(|| m.GetCurrentSession().ok());
-                let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c);
+            if news.sessions || turn || watch.is_none() {
+                let before = watch.as_ref().map(|w| name(&w.session)).unwrap_or_default();
+                let chosen = picked
+                    .as_ref()
+                    .and_then(|p| all.iter().find(|s| name(s) == *p).cloned())
+                    .or_else(|| m.GetCurrentSession().ok().filter(|c| all.iter().any(|s| name(s) == name(c))));
+                let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c || !news.sessions && !turn && name(c) == before);
                 if !same {
-                    let before = watch.as_ref().map(|w| name(&w.session));
                     watch = chosen.and_then(|c| Watch::new(c, &own).ok());
-                    if before != watch.as_ref().map(|w| name(&w.session)) {
-                        song = Default::default();
-                        timeline = Timeline::default();
-                    }
-                    cmd = Cmd::Song;
-                }
-            }
-            if matches!(cmd, Cmd::Song | Cmd::Changed) && timeline.stale_end.is_some() {
-                if let Ok(fresh) = m.GetCurrentSession() {
-                    if !watch.as_ref().is_some_and(|w| w.session == fresh) {
-                        watch = Watch::new(fresh, &own).ok();
-                    }
+                    timeline = Timeline::default();
+                    news.song = true;
                 }
             }
             if let Some(w) = &watch {
                 let s = &w.session;
-                let _ = match cmd {
-                    Cmd::Toggle => s.TryTogglePlayPauseAsync().map(|_| ()),
-                    Cmd::Next | Cmd::Prev => {
+                let _ = match wish {
+                    Some(Cmd::Toggle) => s.TryTogglePlayPauseAsync().map(|_| ()),
+                    Some(Cmd::Next) | Some(Cmd::Prev) => {
                         let tx2 = own.clone();
                         std::thread::spawn(move || {
                             std::thread::sleep(std::time::Duration::from_millis(500));
                             let _ = tx2.send(Cmd::Song);
                         });
-                        if cmd == Cmd::Next {
+                        if wish == Some(Cmd::Next) {
                             s.TrySkipNextAsync().map(|_| ())
                         } else {
                             s.TrySkipPreviousAsync().map(|_| ())
                         }
                     }
-                    Cmd::Seek(t) => s.TryChangePlaybackPositionAsync((t * TICKS) as i64).map(|_| ()),
+                    Some(Cmd::Seek(t)) => s.TryChangePlaybackPositionAsync((t * TICKS) as i64).map(|_| ()),
                     _ => Ok(()),
                 };
-                // Always check title and artist, so an auto-advance can't be missed.
-                if let Ok(p) = s.TryGetMediaPropertiesAsync().and_then(|a| a.join()) {
-                    let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
-                    let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
-                    let changed = song.0 != title || song.1 != artist;
-                    // Decoding the cover is the costly part, so only do it when needed.
-                    if changed || song.2.is_none() || cmd == Cmd::Song {
+                if !(news.song || again || song.0.is_empty()) && song.2.is_none() {
+                    (news.song, again) = (true, true);
+                }
+                if news.song {
+                    if let Ok(p) = s.TryGetMediaPropertiesAsync().and_then(|a| a.join()) {
+                        let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
+                        let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
                         let new = p.Thumbnail().ok().and_then(|t| cover(&t));
-                        let keep = !changed && (song.2.as_deref() == new.as_ref() || (new.is_none() && song.2.is_some()));
+                        let keep = song.0 == title && song.1 == artist && (song.2.as_deref() == new.as_ref() || (new.is_none() && song.2.is_some()));
                         if !keep {
+                            again &= song.0 == title && song.1 == artist;
+                            if song.0 != title {
+                                song_at = Instant::now();
+                            }
                             song = (title, artist, new.map(Arc::new));
                         }
                     }
@@ -414,51 +455,193 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 song = Default::default();
                 timeline = Timeline::default();
             }
-            let now = watch
-                .as_ref()
-                .and_then(|w| read(&w.session, &song, all.len()).ok())
-                .filter(|(t, _)| !t.title.is_empty())
-                .map(|(mut t, stamp)| {
-                    timeline.fix(&mut t, stamp);
-                    t
-                });
+            let now = watch.as_ref().and_then(|w| read(&w.session, &song, all.len()).ok()).filter(|(t, _)| !t.title.is_empty()).map(|(mut t, raw)| {
+                timeline.fix(&mut t, raw);
+                t
+            });
             if now != last {
                 last = now.clone();
                 post(now);
             }
-            let at_end = last.as_ref().is_some_and(|t| t.playing && t.duration > 0.0 && t.now() >= t.duration - 0.5);
-            let playing_now = last.as_ref().is_some_and(|t| t.playing);
-            let settling = timeline.age() < 5.0;
-            let timeout = if settling {
-                Some(std::time::Duration::from_millis(500))
-            } else if at_end {
-                Some(std::time::Duration::from_secs(1))
-            } else if playing_now {
-                Some(std::time::Duration::from_secs(2))
-            } else {
-                None
-            };
-            cmd = match timeout {
-                Some(dur) => match rx.recv_timeout(dur) {
+            let _ = song_at;
+            let next_cmd = if watch.is_some() {
+                match rx.recv_timeout(std::time::Duration::from_secs(2)) {
                     Ok(c) => c,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if at_end || settling { Cmd::Song } else { Cmd::Changed }
-                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Cmd::Sessions,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                },
-                None => match rx.recv() {
+                }
+            } else {
+                match rx.recv() {
                     Ok(c) => c,
-                    Err(_) => break,
-                },
-            };
-            // Players announce every change several times over.
-            while cmd == Cmd::Changed {
-                match rx.try_recv() {
-                    Ok(c) => cmd = c,
                     Err(_) => break,
                 }
-            }
+            };
+            (news, wish) = gather(next_cmd, &rx);
         }
     });
     tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(title: &str, duration: f64, raw_position: f64) -> Track {
+        Track {
+            app: String::new(),
+            title: title.into(),
+            artist: String::new(),
+            cover: None,
+            playing: true,
+            position: raw_position,
+            duration,
+            at: Instant::now(),
+            can_next: false,
+            can_prev: false,
+            can_seek: duration > 0.0,
+            sources: 1,
+        }
+    }
+
+    #[test]
+    fn hides_a_timeline_reused_from_the_previous_song() {
+        let mut timeline = Timeline::default();
+        let mut old = track("Sakkarai Nilave", 340.501, 297.074);
+        timeline.fix(&mut old, 297.074);
+        assert_eq!(old.duration, 340.501);
+        assert!(old.can_seek);
+
+        let mut next = track("Nenjam Ennum", 340.501, 340.456);
+        timeline.fix(&mut next, 340.456);
+        assert_eq!(next.duration, 0.0);
+        assert!(!next.can_seek);
+
+        // Repeated events with the same stale values must not make them valid.
+        let mut still_stale = track("Nenjam Ennum", 340.501, 340.456);
+        timeline.fix(&mut still_stale, 340.456);
+        assert_eq!(still_stale.duration, 0.0);
+        assert!(!still_stale.can_seek);
+    }
+
+    #[test]
+    fn hides_previous_length_when_the_new_song_restarts_at_zero() {
+        let mut timeline = Timeline::default();
+        let mut old = track("Pondatti", 182.0, 182.0);
+        timeline.fix(&mut old, 182.0);
+
+        // BitChord keeps the old length but resets position to 0 for the next song.
+        let mut next = track("Othakada Othakada Machan", 182.0, 0.0);
+        timeline.fix(&mut next, 0.0);
+        assert_eq!(next.duration, 0.0);
+        assert_eq!(next.position, 0.0);
+        assert!(!next.can_seek);
+    }
+
+    #[test]
+    fn keeps_hiding_reused_length_while_the_position_of_the_new_song_advances() {
+        let mut timeline = Timeline::default();
+        let mut old = track("Pondatti", 182.0, 180.0);
+        timeline.fix(&mut old, 180.0);
+
+        let mut next = track("Othakada Othakada Machan", 182.0, 28.0);
+        timeline.fix(&mut next, 28.0);
+        assert_eq!(next.duration, 0.0);
+
+        // The position moved on, but 182 seconds still belongs to the old song.
+        let mut later = track("Othakada Othakada Machan", 182.0, 31.0);
+        timeline.fix(&mut later, 31.0);
+        assert_eq!(later.duration, 0.0);
+        assert!(!later.can_seek);
+
+        // Only a different duration proves the new song's timeline is here.
+        let mut fresh = track("Othakada Othakada Machan", 266.0, 31.0);
+        timeline.fix(&mut fresh, 31.0);
+        assert_eq!(fresh.duration, 266.0);
+        assert!(fresh.can_seek);
+    }
+
+    #[test]
+    fn shows_a_refreshed_timeline_whose_length_moved_slightly() {
+        let mut timeline = Timeline::default();
+        let mut old = track("Pondatti", 257.325, 250.0);
+        timeline.fix(&mut old, 250.0);
+
+        let mut next = track("Pudikale Pudikudhu", 257.325, 0.013);
+        timeline.fix(&mut next, 0.013);
+        assert_eq!(next.duration, 0.0);
+
+        // The player later refreshes with the real position and a 24ms length correction.
+        let mut fresh = track("Pudikale Pudikudhu", 257.301, 205.385);
+        timeline.fix(&mut fresh, 205.385);
+        assert_eq!(fresh.duration, 257.301);
+        assert_eq!(fresh.position, 205.385);
+        assert!(fresh.can_seek);
+    }
+
+    #[test]
+    fn hides_a_position_that_does_not_fit_the_reported_length() {
+        let mut timeline = Timeline::default();
+        let mut old = track("Sakkarai Nilave", 340.501, 339.5);
+        timeline.fix(&mut old, 339.5);
+
+        let mut next = track("Nenjam Ennum", 233.741, 340.456);
+        timeline.fix(&mut next, 340.456);
+        assert_eq!(next.duration, 0.0);
+        assert_eq!(next.position, 0.0);
+        assert!(!next.can_seek);
+    }
+
+    #[test]
+    fn shows_the_fresh_timeline_once_the_player_reports_it() {
+        let mut timeline = Timeline::default();
+        let mut old = track("Sakkarai Nilave", 340.501, 339.5);
+        timeline.fix(&mut old, 339.5);
+        let mut next = track("Nenjam Ennum", 340.501, 340.456);
+        timeline.fix(&mut next, 340.456);
+        assert_eq!(next.duration, 0.0);
+
+        let mut fresh = track("Nenjam Ennum", 220.0, 0.5);
+        timeline.fix(&mut fresh, 0.5);
+        assert_eq!(fresh.duration, 220.0);
+        assert_eq!(fresh.position, 0.5);
+        assert!(fresh.can_seek);
+    }
+
+    #[test]
+    fn hides_a_playing_timeline_that_ran_past_its_end() {
+        let mut timeline = Timeline::default();
+        let mut track = track("Kaadhal Vaithu", 340.501, 340.501);
+        track.position += 10.0;
+        timeline.fix(&mut track, 340.501);
+        assert_eq!(track.duration, 0.0);
+        assert_eq!(track.position, 0.0);
+        assert!(!track.can_seek);
+    }
+
+    #[test]
+    fn accepts_a_timeline_published_before_the_new_title() {
+        let mut timeline = Timeline::default();
+        let mut old = track("Sakkarai Nilave", 180.0, 179.0);
+        timeline.fix(&mut old, 179.0);
+
+        // Some players update the timeline a moment before the title.
+        let mut early = track("Sakkarai Nilave", 220.0, 0.5);
+        timeline.fix(&mut early, 0.5);
+        let mut next = track("Nenjam Ennum", 220.0, 0.5);
+        timeline.fix(&mut next, 0.5);
+        assert_eq!(next.duration, 220.0);
+        assert_eq!(next.position, 0.5);
+        assert!(next.can_seek);
+    }
+
+    #[test]
+    fn always_hides_duration_for_bitchord() {
+        let mut timeline = Timeline::default();
+        let mut t = track("Chinna Chinna Asai", 294.0, 30.0);
+        t.app = "in.bitchord.desktop".into();
+        timeline.fix(&mut t, 30.0);
+        assert_eq!(t.duration, 0.0);
+        assert_eq!(t.position, 0.0);
+        assert!(!t.can_seek);
+    }
 }

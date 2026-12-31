@@ -122,6 +122,7 @@ impl Engine {
 #[serde(rename_all = "kebab-case")]
 pub enum Island {
     Status,
+    Clock,
     Pill,
     Apps,
     Memory,
@@ -142,6 +143,7 @@ pub enum Island {
 impl Island {
     pub const ALL: &'static [Island] = &[
         Island::Status,
+        Island::Clock,
         Island::Pill,
         Island::Apps,
         Island::Memory,
@@ -296,6 +298,26 @@ pub struct Bar {
     pub status_wifi: bool,
     pub status_battery: bool,
     pub status_weather: bool,
+    /// Named folders/groups of apps in the Apps pill.
+    pub app_groups: Vec<AppGroup>,
+    /// Individual islands pinned to the top edge (when bar is horizontal).
+    pub top_islands: Vec<Island>,
+    /// Individual islands pinned to the bottom edge (when bar is horizontal).
+    pub bottom_islands: Vec<Island>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppGroup {
+    pub id: String,
+    pub name: String,
+    pub apps: Vec<String>,
+}
+
+impl Default for AppGroup {
+    fn default() -> Self {
+        Self { id: String::new(), name: String::from("Folder"), apps: Vec::new() }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -388,6 +410,111 @@ impl Bar {
 impl Bar {
     pub const ICON_SIZE_MIN: f32 = 16.0;
     pub const ICON_SIZE_MAX: f32 = 32.0;
+
+    /// Effective screen edge for an individual island.
+    pub fn island_edge(&self, i: Island) -> Edge {
+        if self.edge.vertical() {
+            return self.edge;
+        }
+        if self.top_islands.contains(&i) {
+            Edge::Top
+        } else if self.bottom_islands.contains(&i) {
+            Edge::Bottom
+        } else {
+            self.edge
+        }
+    }
+
+    /// Place an individual island on Top or Bottom edge.
+    pub fn set_island_edge(&mut self, i: Island, edge: Edge) {
+        self.top_islands.retain(|x| *x != i);
+        self.bottom_islands.retain(|x| *x != i);
+        if edge != self.edge {
+            match edge {
+                Edge::Top => self.top_islands.push(i),
+                Edge::Bottom => self.bottom_islands.push(i),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn app_group(&self, id: &str) -> Option<&AppGroup> {
+        self.app_groups.iter().find(|g| g.id == id)
+    }
+
+    pub fn app_group_for(&self, app_id: &str) -> Option<&AppGroup> {
+        self.app_groups.iter().find(|g| g.apps.iter().any(|a| a == app_id))
+    }
+
+    pub fn create_app_group(&mut self, name: &str, apps: Vec<String>) -> String {
+        let mut n = self.app_groups.len() + 1;
+        let id = loop {
+            let candidate = format!("grp-{n}");
+            if !self.app_groups.iter().any(|g| g.id == candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        let mut unique = Vec::new();
+        for a in apps {
+            for g in &mut self.app_groups {
+                g.apps.retain(|x| x != &a);
+            }
+            if !unique.contains(&a) {
+                unique.push(a);
+            }
+        }
+        self.app_groups.retain(|g| !g.apps.is_empty());
+        let label = if name.trim().is_empty() { format!("Folder {}", self.app_groups.len() + 1) } else { name.trim().to_owned() };
+        self.app_groups.push(AppGroup { id: id.clone(), name: label, apps: unique });
+        id
+    }
+
+    pub fn add_to_app_group(&mut self, group_id: &str, app_id: &str) {
+        for g in &mut self.app_groups {
+            if g.id != group_id {
+                g.apps.retain(|a| a != app_id);
+            }
+        }
+        if let Some(g) = self.app_groups.iter_mut().find(|g| g.id == group_id) {
+            if !g.apps.iter().any(|a| a == app_id) {
+                g.apps.push(app_id.to_owned());
+            }
+        }
+        self.app_groups.retain(|g| !g.apps.is_empty());
+    }
+
+    pub fn remove_from_app_group(&mut self, group_id: &str, app_id: &str) {
+        if let Some(g) = self.app_groups.iter_mut().find(|g| g.id == group_id) {
+            g.apps.retain(|a| a != app_id);
+        }
+        self.app_groups.retain(|g| g.apps.len() > 1);
+    }
+
+    pub fn rename_app_group(&mut self, group_id: &str, name: &str) {
+        if let Some(g) = self.app_groups.iter_mut().find(|g| g.id == group_id) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                g.name = trimmed.to_owned();
+            }
+        }
+    }
+
+    pub fn delete_app_group(&mut self, group_id: &str) {
+        self.app_groups.retain(|g| g.id != group_id);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HomeLayout {
+    #[default]
+    Classic,
+    Dashboard,
+    Split,
+    Compact,
+    Focus,
+    Cards,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -399,6 +526,9 @@ pub struct Home {
     pub todo: bool,
     pub notifications: bool,
     pub calendar: bool,
+    pub stats: bool,
+    pub layout: HomeLayout,
+    pub world_clocks: Vec<(String, i32)>,
     pub focus_minutes: i64,
     pub pill_idle: PillIdle,
 }
@@ -639,7 +769,7 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
+            order: vec![Status, Clock, Pill, Apps, Ai],
             all_screens: true,
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
@@ -669,12 +799,27 @@ impl Default for Bar {
             status_wifi: true,
             status_battery: true,
             status_weather: true,
+            app_groups: vec![],
+            top_islands: vec![],
+            bottom_islands: vec![],
         }
     }
 }
 impl Default for Home {
     fn default() -> Self {
-        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25, pill_idle: PillIdle::Greeting }
+        Self {
+            media: true,
+            timer: true,
+            stash: true,
+            todo: true,
+            notifications: true,
+            calendar: true,
+            stats: true,
+            layout: HomeLayout::Classic,
+            world_clocks: vec![("London".into(), 0), ("Tokyo".into(), 540), ("Los Angeles".into(), -480)],
+            focus_minutes: 25,
+            pill_idle: PillIdle::Greeting,
+        }
     }
 }
 impl Default for WeatherCfg {
@@ -763,7 +908,13 @@ impl Config {
             self.general.language = crate::i18n::AUTO.into();
         }
         let mut seen = std::collections::HashSet::new();
-        self.bar.order.retain(|i| seen.insert(*i));
+        let bar_hidden = |i: &Island| matches!(i, Island::Memory | Island::Cpu | Island::Disk | Island::Network);
+        self.bar.order.retain(|i| !bar_hidden(i) && seen.insert(*i));
+        self.bar.top_islands.retain(|i| !bar_hidden(i));
+        self.bar.bottom_islands.retain(|i| !bar_hidden(i));
+        if self.bar.edge.vertical() {
+            self.bar.edge = Edge::Bottom;
+        }
         for (must, at) in [(Island::Pill, self.bar.order.len() / 2), (Island::Status, 0), (Island::Apps, usize::MAX)] {
             if !self.bar.order.contains(&must) {
                 self.bar.order.insert(at.min(self.bar.order.len()), must);

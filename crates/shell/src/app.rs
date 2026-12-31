@@ -212,7 +212,7 @@ pub struct App {
     pub covered: Vec<isize>,
     reached: Vec<isize>,
     /// The screen where the pointer called the bar back.
-    pub revealed: Option<isize>,
+    pub revealed: Option<(isize, Edge)>,
     pub game: bool,
     visible: bool,
     /// The player whose sound moves the bars.
@@ -280,6 +280,9 @@ impl App {
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
+        if !run.trial {
+            os::downloads::start(link.post(Msg::Downloads));
+        }
         let to = Services {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
@@ -506,13 +509,14 @@ impl App {
 
     /// Start and stop whatever costs something, depending on what is on show.
     fn demand(&mut self) {
-        let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
+        let bar = self.visible && !self.game && self.screens.iter().any(|s| matches!(s.side, Side::Here | Side::Edge(..)));
         let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
             Some(What::Widget(i)) => Some(*i),
             _ => None,
         };
+        let home_open = matches!(self.shown.panel.as_ref().map(|p| &p.what), Some(What::Home)) && self.st.cfg.home.stats;
         let measured = |i: &Island| matches!(i, Island::Memory | Island::Cpu | Island::Disk | Island::Network);
-        let stats = widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured);
+        let stats = home_open || widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured);
         if stats && !self.waiting(Tick::Stats) {
             // Real numbers as soon as possible: the processor's load needs two looks.
             self.after(
@@ -559,7 +563,7 @@ impl App {
         } else {
             self.cancel(Tick::Liquid);
         }
-        let dance = self.visible && !self.game && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave());
+        let dance = self.visible && !self.game && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave(&self.st));
         let player = self.st.track.as_ref().filter(|_| dance).map(|t| t.app.clone());
         if player != self.listening {
             self.listening = player.clone();
@@ -637,8 +641,9 @@ impl App {
                     Some(What::Widget(i)) => Some(*i),
                     _ => None,
                 };
-                let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
-                let disk_bar = bar && self.st.cfg.bar.order.contains(&Island::Disk);
+                let home_open = matches!(self.shown.panel.as_ref().map(|p| &p.what), Some(What::Home)) && self.st.cfg.home.stats;
+                let bar = self.visible && !self.game && self.screens.iter().any(|s| matches!(s.side, Side::Here | Side::Edge(..)));
+                let disk_bar = home_open || bar && self.st.cfg.bar.order.contains(&Island::Disk);
                 let ask = StatsAsk {
                     disks: widget == Some(Island::Disk) || disk_bar,
                     disk_activity: widget == Some(Island::Disk) || disk_bar && self.st.cfg.bar.disk == DiskShows::Activity,
@@ -711,8 +716,10 @@ impl App {
             }
             Tick::Reveal => {
                 if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
-                    self.revealed = Some(s.m.id);
-                    self.look_around();
+                    if let Some(edge) = self.reveal_edge(s) {
+                        self.revealed = Some((s.m.id, edge));
+                        self.look_around();
+                    }
                 }
             }
             Tick::Hop => self.hop(),
@@ -780,12 +787,7 @@ impl App {
                 (self.agents_at, self.st.agents) = (None, None);
                 self.dirty |= topic::APPS | topic::PILL;
             }
-            Tick::Update => {
-                if self.st.cfg.general.updates && !self.st.update.busy() {
-                    crate::update::look(&self.link);
-                    self.after(Tick::Update, LOOK);
-                }
-            }
+            Tick::Update => {}
             Tick::Clean if self.st.update.busy() => {}
             Tick::Clean => crate::update::clean(),
             Tick::Save => self.save(),
@@ -961,7 +963,7 @@ impl App {
     }
     /// Let the icon of an app feel something, wherever it can be seen.
     pub fn poke(&mut self, id: &str, p: Poke) {
-        for s in self.screens.iter_mut().filter(|s| s.side == Side::Here) {
+        for s in self.screens.iter_mut().filter(|s| s.side.shows(&self.st, Island::Apps)) {
             let _ = s.with(&self.st, self.motion, Slot::Bar(Island::Apps), |cx, s| s.page.poke(cx, id, p));
         }
     }
@@ -1057,7 +1059,7 @@ impl App {
                 let Some(v) = active_levels(self.listening.is_some(), playing, v) else { return };
                 st.levels = v;
                 let flat = v == [0.0; os::audio::BANDS];
-                for s in self.screens.iter().filter(|s| flat || s.has_wave()) {
+                for s in self.screens.iter().filter(|s| flat || s.has_wave(&self.st)) {
                     s.levels(&v, Duration::from_millis(60));
                 }
             }
@@ -1131,6 +1133,13 @@ impl App {
                     st.top = t;
                 }
                 self.dirty |= topic::STATS;
+            }
+            Msg::Downloads(list) => {
+                if let Some(first) = list.first() {
+                    st.last_download = Some(first.clone());
+                }
+                st.downloads = list;
+                self.dirty |= topic::CLOCK;
             }
             Msg::Copied(c) => self.copied(c),
             Msg::Dragged => self.drag_on(),
@@ -1587,7 +1596,17 @@ impl App {
             smooth_core::tasks::pins_first(&mut st.order, &pins);
             self.pins_were.clone_from(&pins);
         }
-        let tasks = smooth_core::tasks::arrange(&mut st.order, &pins, &pairs, &st.cfg.bar.hidden_apps);
+        let mut arrange_pins = pins.clone();
+        for g in &st.cfg.bar.app_groups {
+            let key = format!("group:{}", g.id);
+            if !arrange_pins.contains(&key) {
+                arrange_pins.push(key);
+            }
+        }
+        let tasks: Vec<_> = smooth_core::tasks::arrange(&mut st.order, &arrange_pins, &pairs, &st.cfg.bar.hidden_apps)
+            .into_iter()
+            .filter(|t| !t.id.starts_with("group:"))
+            .collect();
         for id in owner.values() {
             if id.contains(":\\") && !st.apps.iter().any(|a| a.id == *id) && !st.names.contains_key(id) {
                 st.names.insert(id.clone(), util::file_stem(id));
@@ -1653,13 +1672,22 @@ impl App {
             }
             self.dirty |= topic::CLOCK;
         }
-        if let Some(m) = self.revealed {
+        if let Some((m, edge)) = self.revealed {
             // Shown by the pointer at the edge; hidden again once the pointer is elsewhere.
-            let near = !covered.contains(&m) && self.screens.iter().any(|s| s.m.id == m && self.near(s));
             let busy = self.shown.panel.is_some() || self.shown.menu.is_some() || !matches!(self.grab, crate::input::Grab::None) || self.in_tray_menu();
-            if !near && !busy {
+            let next_edge = if covered.contains(&m) {
+                None
+            } else {
+                self.screens.iter().find(|s| s.m.id == m).and_then(|s| self.reveal_edge(s))
+            };
+            if next_edge.is_none() && !busy {
                 self.revealed = None;
             } else {
+                if let Some(ne) = next_edge {
+                    if !busy && ne != edge {
+                        self.revealed = Some((m, ne));
+                    }
+                }
                 self.after(Tick::Look, 400);
             }
         }
@@ -1679,9 +1707,11 @@ impl App {
             let s = &self.screens[n];
             let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
             // It does not leave from under the pointer, except for something that is full screen.
-            if away && !full && s.side == Side::Here && self.revealed.is_none() && self.near(s) {
-                self.revealed = Some(id);
-                self.after(Tick::Look, 400);
+            if away && !full && matches!(s.side, Side::Here | Side::Edge(..)) && self.revealed.is_none() {
+                if let Some(edge) = self.reveal_edge(s) {
+                    self.revealed = Some((id, edge));
+                    self.after(Tick::Look, 400);
+                }
             }
             let s = &self.screens[n];
             let panel = self.shown.panel.as_ref().filter(|p| p.monitor == id).map(|p| in_the_middle(&p.what));
@@ -1693,7 +1723,8 @@ impl App {
             let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
             let side = Side::of(Scene {
                 away,
-                revealed: self.revealed == Some(id),
+                revealed: self.revealed.is_some_and(|(m, _)| m == id),
+                edge: self.revealed.filter(|(m, _)| *m == id).map(|(_, e)| e).filter(|_| !self.st.cfg.bar.edge.vertical()),
                 used: panel == Some(false) && !shot || panel.is_none() && menu,
                 middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
                 news: pointed || shot || self.news(full),
@@ -1725,14 +1756,24 @@ impl App {
             util::cursor()
         }
     }
-    /// How far the pointer is from the edge the bar is at, if it is on that screen.
+    /// How far the pointer is from the active edge(s) of the bar, if it is on that screen.
     pub fn depth(&self, s: &Overlay) -> Option<i32> {
         let (x, y) = self.pointer();
-        (util::monitor_at(x, y) == s.m.id).then_some(match self.st.cfg.bar.edge {
-            Edge::Bottom => s.m.y + s.m.h - y,
-            Edge::Top => y - s.m.y,
-            Edge::Left => x - s.m.x,
-            Edge::Right => s.m.x + s.m.w - x,
+        if util::monitor_at(x, y) != s.m.id {
+            return None;
+        }
+        Some(if !self.st.cfg.bar.edge.vertical() {
+            let has_top = self.st.cfg.bar.order.iter().any(|i| self.st.cfg.bar.island_edge(*i) == Edge::Top);
+            let has_bottom = self.st.cfg.bar.order.iter().any(|i| self.st.cfg.bar.island_edge(*i) == Edge::Bottom);
+            match (has_top, has_bottom) {
+                (true, true) => (y - s.m.y).min(s.m.y + s.m.h - y),
+                (true, false) => y - s.m.y,
+                _ => s.m.y + s.m.h - y,
+            }
+        } else if self.st.cfg.bar.edge == Edge::Left {
+            x - s.m.x
+        } else {
+            s.m.x + s.m.w - x
         })
     }
     /// Where along the bar the pointer is, if it is on that screen.
@@ -1745,6 +1786,28 @@ impl App {
     }
     fn near(&self, s: &Overlay) -> bool {
         self.depth(s).is_some_and(|d| (d as f32) < 80.0 * s.scale)
+    }
+    /// Which edge the pointer is near on screen `s`, if any.
+    pub fn reveal_edge(&self, s: &Overlay) -> Option<Edge> {
+        let (x, y) = self.pointer();
+        if util::monitor_at(x, y) != s.m.id {
+            return None;
+        }
+        if self.st.cfg.bar.edge.vertical() {
+            return self.near(s).then_some(self.st.cfg.bar.edge);
+        }
+        let has_top = self.st.cfg.bar.order.iter().any(|i| self.st.cfg.bar.island_edge(*i) == Edge::Top);
+        let has_bottom = self.st.cfg.bar.order.iter().any(|i| self.st.cfg.bar.island_edge(*i) == Edge::Bottom);
+        let top_d = y - s.m.y;
+        let bot_d = s.m.y + s.m.h - y;
+        let top_near = has_top && (top_d as f32) < 80.0 * s.scale;
+        let bot_near = has_bottom && (bot_d as f32) < 80.0 * s.scale;
+        match (top_near, bot_near) {
+            (true, true) => Some(if top_d <= bot_d { Edge::Top } else { Edge::Bottom }),
+            (true, false) => Some(Edge::Top),
+            (false, true) => Some(Edge::Bottom),
+            (false, false) => None,
+        }
     }
 
     fn power(&mut self) -> bool {
@@ -1807,7 +1870,8 @@ impl App {
             What::Widget(i) => *i,
             What::Weather | What::Quick(_) => Island::Status,
             What::Start if self.st.cfg.bar.floating_panels => Island::Apps,
-            What::Windows(_) => Island::Apps,
+            What::Clock => Island::Clock,
+            What::Windows(_) | What::AppGroup(_) => Island::Apps,
             _ => Island::Pill,
         };
         let from = from.or_else(|| {
@@ -1990,7 +2054,7 @@ impl App {
     }
     /// Whether this is already open, in any of its variants.
     pub fn is_open(&self, w: &What, monitor: isize) -> bool {
-        self.shown.panel.as_ref().is_some_and(|p| p.monitor == monitor && (p.what == *w || matches!((&p.what, w), (What::Quick(_), What::Quick(_)))))
+        self.shown.panel.as_ref().is_some_and(|p| p.monitor == monitor && (p.what == *w || matches!((&p.what, w), (What::Quick(_), What::Quick(_)) | (What::Settings(_), What::Settings(_)))))
     }
 
     // Things that happen to the user.
@@ -2233,13 +2297,7 @@ impl App {
             t.until += Duration::from_secs(6);
         }
     }
-    pub fn look_for_update(&mut self) {
-        if !self.st.update.busy() {
-            self.st.update.stage = Stage::Looking;
-            self.dirty |= topic::UPDATE;
-            crate::update::look(&self.link);
-        }
-    }
+    pub fn look_for_update(&mut self) {}
     fn newest(&mut self, a: Answer) {
         let u = &mut self.st.update;
         if u.busy() {
@@ -2530,7 +2588,7 @@ fn uses_solid(surface: Surface, transparency: bool) -> bool {
 
 /// Whether a surface needs the wallpaper blurred ahead of time instead of live.
 fn uses_wallpaper(surface: Surface, win11: bool) -> bool {
-    surface == Surface::Frosted || (matches!(surface, Surface::Glass | Surface::LiquidGlass) && !win11)
+    matches!(surface, Surface::Glass | Surface::LiquidGlass | Surface::Frosted) && !win11
 }
 
 /// What an appearance or language change asks the app to do.
@@ -2626,7 +2684,7 @@ mod tests {
         }
         assert!(!uses_wallpaper(Surface::Glass, true));
         assert!(uses_wallpaper(Surface::Glass, false));
-        assert!(uses_wallpaper(Surface::Frosted, true));
+        assert!(!uses_wallpaper(Surface::Frosted, true));
         assert!(uses_wallpaper(Surface::Frosted, false));
         assert!(!uses_wallpaper(Surface::Solid, true));
         assert!(!uses_wallpaper(Surface::Solid, false));

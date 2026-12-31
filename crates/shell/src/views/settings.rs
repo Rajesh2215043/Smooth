@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 pub const W: f32 = 880.0;
 pub const H: f32 = 620.0;
-const NAV: f32 = 216.0;
+const NAV: f32 = 236.0;
 const ROW_PAD: f32 = 16.0;
 const ROW_RADIUS: f32 = 14.0;
 
@@ -71,7 +71,7 @@ pub fn draw(ui: &mut Ui, p: Page) {
         rows(&mut l, p);
         1e5 - l.a.h
     };
-    ui.out.body = Some((a, h + 12.0));
+    ui.out.body = Some((a, h + 28.0));
 }
 
 pub fn body(ui: &mut Ui, p: Page) {
@@ -189,7 +189,8 @@ macro_rules! picks {
 
 pub fn island_name(i: Island) -> &'static str {
     match i {
-        Island::Status => tr("Clock and status"),
+        Island::Status => tr("Quick settings"),
+        Island::Clock => "Date & time",
         Island::Tray => tr("Tray icons"),
         Island::Pill => tr("Pill"),
         Island::Apps => tr("Apps"),
@@ -218,7 +219,7 @@ fn rows(l: &mut List, p: Page) {
             let label = smooth_core::i18n::find(&cfg.general.language).map_or(tr("Auto"), |l| l.name());
             let widest = all.iter().map(|l| l.name()).chain([tr("Auto")]).map(|n| l.ui.p.measure(n, 13.0, 600)).fold(0.0, f32::max);
             l.select(tr("Language"), "", label, widest, Menu::Language);
-            l.field(tr("What to call you"), "", Field::Name, st.user.split(' ').next().unwrap_or(""));
+            l.field("Display name", "", Field::Name, st.user.split(' ').next().unwrap_or(""));
             l.pick(tr("Size"), "", picks!(cfg.general.size, general.size; tr("Small") => Size::Small, tr("Normal") => Size::Normal, tr("Large") => Size::Large, tr("Larger") => Size::Larger));
             l.pick(tr("Clock"), "", picks!(cfg.general.clock, general.clock; tr("Automatic") => Clock::Auto, tr("24 h") => Clock::H24, tr("12 h") => Clock::H12));
             l.toggle(tr("Show seconds"), "", cfg.general.clock_seconds, |c| c.general.clock_seconds ^= true);
@@ -238,12 +239,12 @@ fn rows(l: &mut List, p: Page) {
             let look = &cfg.look;
             l.section(tr("Theme"));
             l.pick(
-                tr("Colour scheme"),
+                "Color scheme",
                 "",
-                picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto, tr("Monochrome") => Theme::Mono),
+                picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, "System" => Theme::Auto, "Mono" => Theme::Mono),
             );
             if look.monochrome() {
-                l.note(tr("Monochrome removes colour from the glass, menus, pictures, icons and highlights while keeping text readable."));
+                l.note("Monochrome removes color from the glass, menus, pictures, icons, and highlights while keeping text readable.");
             }
             l.toggle(tr("Auto theme schedule"), tr("Light 07:00 – 19:00, Dark at night"), look.auto_theme_schedule.is_some(), |c| {
                 c.look.auto_theme_schedule = if c.look.auto_theme_schedule.is_some() { None } else { Some((7, 19)) };
@@ -251,22 +252,8 @@ fn rows(l: &mut List, p: Page) {
             l.section(tr("Surface"));
             l.pick(
                 tr("Style"),
-                tr("Glass blurs live; Frosted prepares the wallpaper once; Solid is opaque"),
+                "Live blur for Glass & Frosted; opaque for Solid",
                 picks!(cfg.look.surface, look.surface; tr("Glass") => Surface::Glass, tr("Liquid Glass") => Surface::LiquidGlass, tr("Frosted") => Surface::Frosted, tr("Solid") => Surface::Solid),
-            );
-            l.toggle(
-                tr("Enable Liquid Glass"),
-                tr("Refractive blur with white tint and inner specular shine"),
-                look.surface == Surface::LiquidGlass && look.liquid_glass,
-                |c| {
-                    if c.look.surface == Surface::LiquidGlass && c.look.liquid_glass {
-                        c.look.liquid_glass = false;
-                        c.look.surface = Surface::Glass;
-                    } else {
-                        c.look.liquid_glass = true;
-                        c.look.surface = Surface::LiquidGlass;
-                    }
-                },
             );
             if look.liquid_active().is_some() {
                 l.slide(
@@ -278,10 +265,14 @@ fn rows(l: &mut List, p: Page) {
                     Slide::LiquidIntensity,
                 );
             }
-            if let Some(q) = l.row(tr("Tint"), tr("How strongly the glass is coloured"), 230.0) {
-                let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
-                l.ui.slider(r, (look.tint - 0.3) / 0.65, None, tr("Tint"), Slide::Tint);
-            }
+            l.slide(
+                tr("Tint"),
+                "How strongly the glass is colored",
+                (look.tint - 0.3) / 0.65,
+                format!("{:.0}%", look.tint * 100.0),
+                tr("Tint"),
+                Slide::Tint,
+            );
             l.slide(
                 tr("Surface opacity"),
                 tr("Lower lets more of the background through"),
@@ -380,7 +371,7 @@ fn rows(l: &mut List, p: Page) {
             l.pick(tr("Character"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm));
             l.pick(tr("Speed"), "", picks!(cfg.look.speed, look.speed; tr("Relaxed") => MotionSpeed::Relaxed, tr("Normal") => MotionSpeed::Normal, tr("Snappy") => MotionSpeed::Snappy));
             l.toggle(tr("Scroll long titles"), "", look.marquee, |c| c.look.marquee ^= true);
-            l.toggle(tr("Colour from the album cover"), "", look.album_colour, |c| c.look.album_colour ^= true);
+            l.toggle("Color from album cover", "", look.album_colour, |c| c.look.album_colour ^= true);
             if !st.look.animations {
                 l.note(tr("Animation effects are switched off in Windows, so everything appears at once here too."));
             } else {
@@ -392,37 +383,47 @@ fn rows(l: &mut List, p: Page) {
         }
         Page::Bar => {
             l.section(tr("Position"));
-            l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top, tr("Left") => Edge::Left, tr("Right") => Edge::Right));
-            l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
+            l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top));
+            l.toggle("Show on all screens", "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
             if cfg.bar.all_screens {
                 l.pick(
                     tr("Open apps"),
-                    tr("On the bar of each screen"),
+                    "Apps shown per screen",
                     picks!(cfg.bar.apps_on, bar.apps_on; tr("All") => AppsOn::Everywhere, tr("All on main") => AppsOn::MainAndOwn, tr("Only its own") => AppsOn::Own),
                 );
             }
             l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
             l.pick(
                 tr("Hide by itself"),
-                tr("Touch the screen edge to bring it back"),
+                "Hover screen edge to show",
                 picks!(cfg.bar.hide, bar.hide; tr("Never") => Hide::Never, tr("When in the way") => Hide::Covered, tr("Always") => Hide::Always),
             );
             match cfg.bar.hide {
                 Hide::Never => l.toggle(tr("Keep space for the bar"), tr("Maximised windows end above it"), cfg.bar.reserve_space, |c| c.bar.reserve_space ^= true),
                 Hide::Covered => l.note(tr("The bar leaves while a window reaches it. The pill still comes out for notifications, codes and the volume.")),
-                Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
+                Hide::Always => l.note("The pill still appears for notifications, codes, and volume."),
             }
             l.section(tr("Islands"));
             l.note(tr("Drag islands along the bar or use arrows to swap their order."));
             l.button(tr("Tray icons"), "", tr("Choose"), Act::Open(What::Quick(Quick::Tray)));
             let total_order = cfg.bar.order.len();
             for (idx, &i) in cfg.bar.order.iter().enumerate() {
-                if let Some(q) = l.row(island_name(i), "", 124.0) {
+                let row_lbl = if i == Island::Tray { "Tray position" } else { island_name(i) };
+                if let Some(q) = l.row(row_lbl, "", 198.0) {
                     let mut x = q.right();
                     if !i.fixed() && i != Island::Tray {
                         x -= 48.0;
                         let sw = rect(x, q.cy() - 13.0, 44.0, 26.0);
                         l.ui.toggle(sw, 0.0, 13.0, true, island_name(i), Act::Set(Rc::new(move |c| c.bar.order.retain(|x| *x != i))));
+                    }
+                    if !cfg.bar.edge.vertical() {
+                        x -= 68.0;
+                        let cur = cfg.bar.island_edge(i);
+                        let next = if cur == Edge::Top { Edge::Bottom } else { Edge::Top };
+                        let label = if cur == Edge::Top { "Top" } else { "Bottom" };
+                        let r = rect(x, q.cy() - 13.0, 64.0, 26.0);
+                        let kind = if cur != cfg.bar.edge { crate::ui::Kind::Primary } else { crate::ui::Kind::Normal };
+                        l.ui.button(r, None, label, kind, Act::SetIslandEdge(i, next));
                     }
                     if idx + 1 < total_order {
                         x -= 32.0;
@@ -442,11 +443,8 @@ fn rows(l: &mut List, p: Page) {
                     }
                 }
             }
-            for i in Island::ALL.iter().copied().filter(|i| !i.fixed() && *i != Island::Tray && !cfg.bar.order.contains(i)) {
+            for i in Island::ALL.iter().copied().filter(|i| !i.fixed() && *i != Island::Tray && !matches!(i, Island::Memory | Island::Cpu | Island::Disk | Island::Network) && !cfg.bar.order.contains(i)) {
                 l.switch(island_name(i), "", false, Act::Set(Rc::new(move |c| c.bar.order.push(i))));
-            }
-            if cfg.bar.order.contains(&Island::Disk) {
-                l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
             }
             l.section(tr("Favorite folders"));
             l.button(tr("Add folder"), tr("Show favorite folders on the bar"), tr("Choose"), Act::ChooseFolder);
@@ -491,8 +489,15 @@ fn rows(l: &mut List, p: Page) {
             }
         }
         Page::Home => {
+            l.section("Layout");
+            l.pick(
+                "Home layout",
+                "Arrange how cards and system stats appear in Home",
+                picks!(cfg.home.layout, home.layout; "Classic" => HomeLayout::Classic, "Dashboard" => HomeLayout::Dashboard, "Split" => HomeLayout::Split, "Compact" => HomeLayout::Compact, "Focus" => HomeLayout::Focus, "Cards" => HomeLayout::Cards),
+            );
             l.section(tr("What the pill opens"));
             l.toggle(tr("Music"), "", cfg.home.media, |c| c.home.media ^= true);
+            l.toggle("System stats", "Memory, Processor, Disks and Network tiles", cfg.home.stats, |c| c.home.stats ^= true);
             l.toggle(tr("Timer and focus"), "", cfg.home.timer, |c| c.home.timer ^= true);
             l.toggle(tr("Stash"), tr("Remembers what you copied"), cfg.home.stash, |c| c.home.stash ^= true);
             l.toggle(tr("To do"), "", cfg.home.todo, |c| c.home.todo ^= true);
@@ -681,23 +686,13 @@ fn rows(l: &mut List, p: Page) {
             l.note(tr("Login codes are forgotten when Smooth closes, unless you pin one. Notifications are only read while the home panel, the pill or login codes need them."));
             l.toggle(tr("Remember what I copy"), tr("Passwords from password managers are always skipped"), cfg.feeds.clipboard, |c| c.feeds.clipboard ^= true);
             l.section(tr("What goes online"));
-            l.note(tr("GitHub is asked for new versions, unless you switch that off. The rest only if you switch it on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser."));
+            l.note("Only the features you switch on go online: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser.");
             l.button(tr("Your data"), "", tr("Open folder"), Act::Url(smooth_platform::util::data_dir().to_string_lossy().into_owned()));
         }
         Page::About => {
             l.section(smooth_core::APP);
-            let u = &st.update;
             let title = format!("{} {}", tr("Version"), Version::own());
-            let last = || u.looked.map_or(String::new(), |t| tr("looked at {}").replace("{}", &st.clock(minutes(t))));
-            match (&u.stage, u.newer()) {
-                (Stage::Fetching(_) | Stage::Ready, _) => drop(l.row(&title, tr("Fetching the new version"), 0.0)),
-                (_, Some(r)) => l.button(&title, &tr("Smooth {} is here").replace("{}", &r.version.to_string()), tr("See what is new"), Act::Open(What::Update)),
-                (Stage::Looking, _) => drop(l.row(&title, tr("Looking for a new version…"), 0.0)),
-                (Stage::Failed(e), _) => l.button(&title, e, tr("Look again"), Act::LookForUpdate),
-                (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("This is the newest version"), last()), tr("Look again"), Act::LookForUpdate),
-                (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
-            }
-            l.toggle(tr("Look for new versions"), tr("Asks GitHub a few times a day; nothing is installed by itself"), cfg.general.updates, |c| c.general.updates ^= true);
+            drop(l.row(&title, "", 0.0));
             l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
             l.section(tr("Diagnostics"));
             l.note(&format!(

@@ -50,6 +50,7 @@ pub fn title(st: &State, w: &What) -> String {
     use smooth_core::i18n::tr;
     match w {
         What::Home => tr("Home").into(),
+        What::Clock => "Date & time".into(),
         What::Start => tr("Start").into(),
         What::Code => tr("Login code").into(),
         What::Clips => tr("Clipboard").into(),
@@ -57,7 +58,12 @@ pub fn title(st: &State, w: &What) -> String {
         What::Update => tr("New version").into(),
         What::Quick(_) => tr("Quick settings").into(),
         What::Weather => tr("Weather").into(),
+        What::Notifications => tr("Notifications").into(),
+        What::Notes => "Notes".into(),
+        What::Todo => tr("To do").into(),
+        What::Reminders => "Reminders".into(),
         What::Windows(id) => st.app_name(id),
+        What::AppGroup(id) => st.cfg.bar.app_group(id).map(|g| g.name.clone()).unwrap_or_else(|| "Folder".into()),
         What::Carried(w) => st.wins.iter().find(|x| x.hwnd == *w).map_or(String::new(), |x| x.title.clone()),
         What::Settings(_) => tr("Settings").into(),
         What::Welcome(_) => smooth_core::APP.into(),
@@ -74,10 +80,11 @@ pub fn topics(w: &What) -> u32 {
     use topic::*;
     match w {
         What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS,
-        What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY,
+        What::Island(I::Status) => NET | SOUND | POWER | WEATHER | PRIVACY,
+        What::Island(I::Clock) => CLOCK | TIMER | AGENDA | STATS,
         What::Island(I::Tray) => TRAY | ICONS,
         What::Island(I::Desktops) => VIEW,
-        What::Island(I::Folders) => ICONS,
+        What::Island(I::Folders) => ICONS | APPS,
         What::Island(I::ShowDesktop) | What::Island(I::Settings) => 0,
         What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
         What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
@@ -87,7 +94,12 @@ pub fn topics(w: &What) -> u32 {
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
         What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
         What::Widget(_) => VIEW,
-        What::Home => MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | LISTS | EDIT | VIEW | UPDATE,
+        What::Home => MEDIA | ICONS | LISTS | EDIT | VIEW | UPDATE | NOTES | AGENDA | STATS,
+        What::Notifications => NOTES | ICONS | VIEW,
+        What::Notes => LISTS | EDIT | VIEW | CLOCK,
+        What::Todo => LISTS | EDIT | VIEW,
+        What::Reminders => AGENDA | CLOCK | EDIT | VIEW,
+        What::Clock => CLOCK | TIMER | AGENDA | EDIT | VIEW | STATS,
         What::Start => SEARCH | ICONS | APPS | EDIT | VIEW,
         What::Code => PILL | VIEW,
         What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK,
@@ -97,6 +109,7 @@ pub fn topics(w: &What) -> u32 {
         What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER,
         What::Weather => WEATHER,
         What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
+        What::AppGroup(_) => APPS | ICONS | VIEW | EDIT,
         What::Carried(_) => APPS | ICONS,
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
@@ -146,6 +159,11 @@ pub fn key(st: &State, w: &What) -> Key {
         ),
         What::Island(i) => (format!("{i:?}"), String::new()),
         What::Home => ("home".into(), format!("{:?}", st.tab)),
+        What::Notifications => ("notifications".into(), String::new()),
+        What::Notes => ("notes".into(), format!("{}:{}", st.notebook, st.note_open.unwrap_or(0))),
+        What::Todo => ("todo".into(), String::new()),
+        What::Reminders => ("reminders".into(), String::new()),
+        What::Clock => ("clock".into(), format!("{}:{}", st.month, st.downloads.len())),
         What::Clips => ("clips".into(), format!("{:?}", st.sort)),
         // The results are chrome, not a list, and the panel changes size: a page change.
         What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), String::new()),
@@ -161,6 +179,11 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
     match w {
         What::Island(i) => bar::size(st, sh, ctx, *i),
         What::Home => home::size(st, ctx),
+        What::Notifications => home::notifications_size(st, ctx),
+        What::Notes => home::notes_size(st, ctx),
+        What::Todo => home::todo_size(st, ctx),
+        What::Reminders => home::reminders_size(st, ctx),
+        What::Clock => home::clock_size(st, ctx),
         What::Start => start::size(st, ctx),
         What::Code => bar::CODE_SIZE,
         What::Clips => clips::size(ctx),
@@ -168,7 +191,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Update => update::size(st, sh, ctx),
         What::Switcher => switcher::size(st, ctx),
         What::Quick(q) => quick::size(st, ctx, *q),
-        What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
+        What::Widget(_) | What::Weather | What::Windows(_) | What::AppGroup(_) => widgets::size(st, ctx, w),
         What::Carried(_) => widgets::PREVIEW,
         What::Menu(m) => menu::size(st, sh, ctx, m),
         What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(420.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
@@ -193,7 +216,7 @@ pub fn radius(st: &State, w: &What, h: f32) -> f32 {
         What::Menu(_) => 18.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,
-        What::Widget(_) | What::Weather | What::Windows(_) => 24.0,
+        What::Widget(_) | What::Weather | What::Windows(_) | What::AppGroup(_) => 24.0,
         _ => 28.0,
     };
     (base * st.cfg.look.radius_scale()).min(h / 2.0)
@@ -203,6 +226,11 @@ pub fn draw(ui: &mut Ui, w: &What) {
     match w {
         What::Island(i) => bar::draw(ui, *i),
         What::Home => home::draw(ui),
+        What::Notifications => home::notifications_draw(ui),
+        What::Notes => home::notes_draw(ui),
+        What::Todo => home::todo_draw(ui),
+        What::Reminders => home::reminders_draw(ui),
+        What::Clock => home::clock_draw(ui),
         What::Start => start::draw(ui),
         What::Code => bar::code(ui),
         What::Clips => clips::draw(ui),
@@ -210,7 +238,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Update => update::draw(ui),
         What::Switcher => switcher::draw(ui),
         What::Quick(q) => quick::draw(ui, *q),
-        What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
+        What::Widget(_) | What::Weather | What::Windows(_) | What::AppGroup(_) | What::Carried(_) => widgets::draw(ui, w),
         What::Menu(m) => menu::draw(ui, m),
         What::Tip(t) => {
             let mut a = ui.p.area();
@@ -229,6 +257,9 @@ pub fn draw(ui: &mut Ui, w: &What) {
 pub fn body(ui: &mut Ui, w: &What) {
     match w {
         What::Home => home::body(ui),
+        What::Notifications => home::notifications_body(ui),
+        What::Todo => home::todo_body(ui),
+        What::Reminders => home::reminders_body(ui),
         What::Start => start::body(ui),
         What::Clips => clips::body(ui),
         What::Quick(q) => quick::body(ui, *q),
@@ -269,7 +300,7 @@ mod tests {
         let settings = What::Settings(Page::Look);
         assert_eq!(radius(&st, &pill, 46.0), 23.0);
         assert_eq!(radius(&st, &settings, 620.0), 28.0);
-        assert_eq!(radius(&st, &What::Menu(Menu::Bar), 220.0), 18.0);
+        assert_eq!(radius(&st, &What::Menu(Menu::Bar(None)), 220.0), 18.0);
         for (shape, exact) in [(PillShape::Rounded, 0.55), (PillShape::Squircle, 0.78), (PillShape::Compact, 0.32)] {
             st.cfg.look.pill_shape = shape;
             assert!((radius(&st, &pill, 46.0) - 23.0 * exact).abs() < 1e-4);

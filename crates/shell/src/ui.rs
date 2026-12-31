@@ -144,6 +144,7 @@ pub enum Drawn {
     /// Name to take a letter from while there is no icon.
     Letter(String),
     Dot(Color),
+    Folder(Color, Color, Vec<Drawn>),
     /// The mark of Start.
     Mark,
 }
@@ -153,6 +154,7 @@ impl PartialEq for Drawn {
             (Drawn::Icon(a, x), Drawn::Icon(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Drawn::Letter(a), Drawn::Letter(b)) => a == b,
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
+            (Drawn::Folder(ab, ar, ai), Drawn::Folder(bb, br, bi)) => ab == bb && ar == br && ai == bi,
             (Drawn::Mark, Drawn::Mark) => true,
             _ => false,
         }
@@ -426,6 +428,20 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
         Drawn::Letter(n) => letter(p, c, n, r),
         Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
+        Drawn::Folder(bg, rim, items) => {
+            p.fill(r, 8.0, *bg);
+            p.stroke(r, 8.0, 1.0, *rim);
+            let mini = 11.0;
+            let gap = 2.0;
+            let sx = r.cx() - mini - gap * 0.5;
+            let sy = r.cy() - mini - gap * 0.5;
+            for (idx, item) in items.iter().take(4).enumerate() {
+                let col = (idx % 2) as f32;
+                let row = (idx / 2) as f32;
+                let mr = rect(sx + col * (mini + gap), sy + row * (mini + gap), mini, mini);
+                draw_sprite(p, c, item, mr);
+            }
+        }
         // Four drops around a point.
         Drawn::Mark => {
             for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {

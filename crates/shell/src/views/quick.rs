@@ -673,7 +673,7 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
             ui.p.icon(g::WIFI[(w.signal as usize / 25).clamp(1, 4)], icon_r, 16.0, c.on_accent);
             top.cut_left(10.0);
             let d_lbl = tr("Disconnect");
-            let dw = ui.p.measure(d_lbl, 12.0, 600) + 22.0;
+            let dw = ui.p.measure(d_lbl, 13.0, 600).ceil() + 24.0;
             ui.button(top.cut_right(dw).center(dw, 30.0), None, d_lbl, Kind::Quiet, Act::Disconnect);
             top.cut_right(8.0);
             ui.text(&w.ssid, rect(top.x, top.y + 1.0, top.w, 19.0), 14.0, 600, c.text);
@@ -818,7 +818,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 let ask = w.secure && !w.known;
                 let act = Act::Connect(w.ssid.clone(), ask);
                 let lbl = tr("Connect");
-                let bw = ui.p.measure(lbl, 12.0, 600) + 20.0;
+                let bw = ui.p.measure(lbl, 13.0, 600).ceil() + 24.0;
                 ui.button(r.cut_right(bw).center(bw, 28.0), None, lbl, Kind::Normal, act.clone());
                 r.cut_right(6.0);
                 ui.spot(r, &w.ssid, 12.0, act).role = Role::Radio(false);
@@ -847,7 +847,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 let mut r = a.cut_top(48.0).inset(0.0, 2.0);
                 let act = Act::BluetoothToggle(d.id.clone());
                 let lbl = if d.connected { tr("Disconnect") } else { tr("Connect") };
-                let bw = ui.p.measure(lbl, 12.0, 600) + 20.0;
+                let bw = ui.p.measure(lbl, 13.0, 600).ceil() + 24.0;
                 ui.button(r.cut_right(bw).center(bw, 28.0), None, lbl, if d.connected { Kind::Quiet } else { Kind::Normal }, act.clone());
                 r.cut_right(6.0);
                 if let Some(b) = d.battery {

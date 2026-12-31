@@ -18,25 +18,43 @@ pub fn strip(st: &State) -> f32 {
 /// Places in units of the interface, on a screen of `w`×`h` such units. Fills in `ctx.apps`.
 /// `grown`: an island that has turned into a panel of that size; the others make room for it.
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
+    let edge = st.cfg.bar.edge;
+    if edge.vertical() {
+        return place_row(st, sh, ctx, grown, &st.cfg.bar.order, edge);
+    }
+    let bottom: Vec<Island> = st.cfg.bar.order.iter().copied().filter(|i| st.cfg.bar.island_edge(*i) == Edge::Bottom).collect();
+    let top: Vec<Island> = st.cfg.bar.order.iter().copied().filter(|i| st.cfg.bar.island_edge(*i) == Edge::Top).collect();
+    let mut out = Vec::new();
+    if !bottom.is_empty() {
+        out.extend(place_row(st, sh, ctx, grown, &bottom, Edge::Bottom));
+    }
+    if !top.is_empty() {
+        out.extend(place_row(st, sh, ctx, grown, &top, Edge::Top));
+    }
+    out
+}
+
+fn place_row(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>, order: &[Island], edge: Edge) -> Vec<(Island, Rect)> {
     let gap = st.cfg.bar.island_gap.clamp(4.0, 24.0);
     let margin = st.cfg.bar.edge_margin.clamp(2.0, 24.0);
     let slot = bar::SLOT + st.cfg.bar.icon_spacing.clamp(0.0, 16.0);
-    let edge = st.cfg.bar.edge;
     let vertical = edge.vertical();
     let span = if vertical { ctx.h } else { ctx.w };
     let extent = |s: (f32, f32)| if vertical { s.1 } else { s.0 };
-    let order = &st.cfg.bar.order;
-    let mid = order.iter().position(|i| *i == Island::Pill).unwrap_or(0);
+    let mid = order.iter().position(|i| *i == Island::Pill).unwrap_or(order.len() / 2);
     let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { extent(bar::size(st, sh, *ctx, *i)) } }).collect();
     // Keep the user's position in the order even when all favourite apps are closed.
     items.retain(|i| i.kind != Island::Tray || i.w > 0.0);
+    let has_apps = order.contains(&Island::Apps);
     // The apps take what the others leave.
     let n = st.tasks_on(ctx.monitor).len();
     loop {
         let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + gap).sum();
-        let (least, room) = (10.0 + slot, span - margin * 2.0 - others);
-        ctx.apps = fit_apps(n, slot, least, room);
-        if ctx.apps >= n.min(4) && room >= least {
+        let (least, room) = if has_apps { (10.0 + slot, span - margin * 2.0 - others) } else { (0.0, span - margin * 2.0 - others) };
+        if has_apps {
+            ctx.apps = fit_apps(n, slot, least, room);
+        }
+        if (!has_apps || ctx.apps >= n.min(4)) && room >= least {
             break;
         }
         // Too tight: apps matter more than the widgets, and those furthest from the pill go first.
@@ -46,6 +64,34 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     }
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
         i.w = extent(bar::size(st, sh, *ctx, Island::Apps));
+    }
+    if let Some((gi, gs)) = grown.filter(|(gi, _)| order.contains(gi)) {
+        if !vertical {
+            let circle = bar::bar_height(st);
+            let gi_idx = order.iter().position(|o| *o == gi).unwrap_or(mid);
+            let needed = |items: &[Item<Island>]| -> f32 {
+                extent(gs) + items.iter().filter(|i| i.kind != gi).map(|i| i.w + gap).sum::<f32>() + margin * 2.0
+            };
+            // First trim app icons one by one if Apps is present, before collapsing any pill to a circle.
+            while needed(&items) > span && ctx.apps > 1 && items.iter().any(|i| i.kind == Island::Apps && i.kind != gi) {
+                ctx.apps -= 1;
+                for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
+                    i.w = extent(bar::size(st, sh, *ctx, Island::Apps));
+                }
+            }
+            // Only the outermost corner pills (one from each end) collapse into circles when space is still tight.
+            let left_corner = items.iter().position(|i| i.kind != gi && i.w > circle);
+            let right_corner = items.iter().rposition(|i| i.kind != gi && i.w > circle);
+            let mut corners: Vec<usize> = [left_corner, right_corner].into_iter().flatten().collect();
+            corners.dedup();
+            corners.sort_by_key(|&idx| std::cmp::Reverse(order.iter().position(|o| *o == items[idx].kind).unwrap_or(mid).abs_diff(gi_idx)));
+            for idx in corners {
+                if needed(&items) <= span {
+                    break;
+                }
+                items[idx].w = circle;
+            }
+        }
     }
     // At the end of the row, the button for the desktop goes to the corner, where Windows has its own. The rest stays in the middle.
     let corner = items.pop_if(|i| i.kind == Island::ShowDesktop).map(|i| Placed { kind: i.kind, x: (span - margin - i.w).floor(), w: i.w });
@@ -58,7 +104,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         }
         room
     });
-    if let Some((i, s)) = grown {
+    if let Some((i, s)) = grown.filter(|(gi, _)| order.contains(gi)) {
         // A panel stays over its island, and one from the side opens away from the pill.
         let at = order.iter().position(|o| *o == i).unwrap_or(mid);
         let hold = match at.cmp(&mid) {
@@ -112,7 +158,8 @@ pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
     let w = size.0.min((ctx.w - 2.0 * margin).max(1.0));
     let h = size.1.min((ctx.h - inset - margin).max(1.0));
     let x = (from.cx() - w / 2.0).clamp(MARGIN, (ctx.w - w - MARGIN).max(MARGIN));
-    let y = if st.cfg.bar.edge == Edge::Bottom { ctx.h - inset - h } else { inset };
+    let is_bottom = if from.w == 0.0 && from.h == 0.0 { st.cfg.bar.edge == Edge::Bottom } else { from.cy() >= ctx.h * 0.5 };
+    let y = if is_bottom { ctx.h - inset - h } else { inset };
     rect(x, y, w, h)
 }
 
@@ -128,7 +175,8 @@ pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect 
     let x = (from.cx() - s.0 / 2.0).clamp(MARGIN, (ctx.w - s.0 - MARGIN).max(MARGIN));
     let rest_pill = bar::pill_rest_height(st);
     let bottom = ctx.h - MARGIN - rest_pill;
-    let y = if st.cfg.bar.edge == Edge::Bottom { from.y.min(bottom + 3.0) - gap - s.1 } else { from.bottom().max(MARGIN + rest_pill - 3.0) + gap };
+    let is_bottom = if from.w == 0.0 && from.h == 0.0 { st.cfg.bar.edge == Edge::Bottom } else { from.cy() >= ctx.h * 0.5 };
+    let y = if is_bottom { from.y.min(bottom + 3.0) - gap - s.1 } else { from.bottom().max(MARGIN + rest_pill - 3.0) + gap };
     rect(x, y.clamp(MARGIN, (ctx.h - s.1 - MARGIN).max(MARGIN)), s.0, s.1)
 }
 /// A menu at a point: beside the pointer, or next to the bar, never off the screen.

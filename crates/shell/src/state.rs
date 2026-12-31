@@ -25,6 +25,10 @@ use std::time::{Duration, Instant};
 pub enum What {
     Island(Island),
     Home,
+    Clock,
+    Notes,
+    Todo,
+    Reminders,
     Start,
     Code,
     /// What was copied, to choose from.
@@ -37,8 +41,11 @@ pub enum What {
     Quick(Quick),
     Widget(Island),
     Weather,
+    Notifications,
     /// The windows of one app.
     Windows(String),
+    /// A folder/group of apps in the bar.
+    AppGroup(String),
     /// One of them, taken from there by the pointer.
     Carried(isize),
     Menu(Menu),
@@ -68,7 +75,10 @@ pub enum Menu {
     Uninstall(String),
     File(String),
     Folder(String),
-    Bar,
+    AppGroup(String),
+    Notebook(String),
+    UserNote(u64),
+    Bar(Option<Island>),
     Power,
     /// The languages to choose from.
     Language,
@@ -79,6 +89,29 @@ pub enum Menu {
     Snap(isize),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NoteSort {
+    #[default]
+    Modified,
+    Created,
+    Title,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteFmt {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    H1,
+    H2,
+    Bullet,
+    Numbered,
+    Code,
+    Undo,
+    Redo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +159,12 @@ pub enum Field {
     Clips,
     /// Inline editor for a copied text item.
     ClipEdit,
+    NoteTitle,
+    NoteBody,
+    WorldClock,
+    NoteSearch,
+    Reminder,
+    AppGroupName,
     TraySearch,
 }
 
@@ -204,6 +243,8 @@ pub enum Act {
     Focus,
     TimerPause,
     TimerStop,
+    StopwatchToggle,
+    StopwatchReset,
     Tab(Tab),
     ToggleRecent,
     /// Copy it and put it where the user was writing.
@@ -217,11 +258,36 @@ pub enum Act {
     Edit(String),
     TodoDone(usize),
     TodoDelete(usize),
+    TodoFilter(bool),
+    WorldClockToggleAdd,
+    WorldClockAdd(String, i32),
+    WorldClockRemove(usize),
+    OpenRecycleBin,
     NoteOpen(u32),
     /// Show a thread of T3 Code.
     Agent(String),
     NoteDismiss(u32),
     NotesClear,
+    UserNoteNew,
+    UserNoteOpen(u64),
+    UserNoteClose,
+    UserNoteDelete(u64),
+    UserNoteRestore(u64),
+    UserNoteEmptyTrash,
+    UserNotePin(u64),
+    UserNoteCopy(u64),
+    SelectNotebook(String),
+    NewNotebook,
+    NotebookRename(String),
+    NotebookDelete(String),
+    NotebookColor(String, usize),
+    NoteSortNext,
+    NotesToggleSidebar,
+    NotesToggleFmt,
+    NoteFormat(NoteFmt),
+    NoteChecklist,
+    NoteRemind,
+    AddReminder(String, i64),
     CopyCode,
     Day(Date),
     Month,
@@ -266,6 +332,11 @@ pub enum Act {
     ChooseFont,
     ChooseFolder,
     ToggleFolder(String),
+    GroupApps(String, String),
+    AddToGroup(String, String),
+    RemoveFromGroup(String, String),
+    DeleteAppGroup(String),
+    SetIslandEdge(Island, smooth_core::config::Edge),
     SetFont(String),
     Connect(String, bool),
     Disconnect,
@@ -363,9 +434,9 @@ pub enum Stage {
     Failed(String),
 }
 impl Update {
-    /// A version newer than this one.
+    /// A version newer than this one (disabled for custom builds).
     pub fn newer(&self) -> Option<&Release> {
-        self.release.as_ref().filter(|r| r.version > Version::own())
+        None
     }
     pub fn busy(&self) -> bool {
         matches!(self.stage, Stage::Fetching(_) | Stage::Ready)
@@ -449,6 +520,9 @@ pub struct State {
     pub cpu: VecDeque<f32>,
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
+    pub downloads: Vec<os::downloads::DownloadItem>,
+    pub last_download: Option<os::downloads::DownloadItem>,
+    pub stopwatch: (Option<Instant>, Duration),
 
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
@@ -465,6 +539,8 @@ pub struct State {
     pub events: Vec<Event>,
     pub own: Vec<OwnEvent>,
     pub todos: Vec<Todo>,
+    pub todo_today: bool,
+    pub world_clock_add: bool,
     pub stash: Stash,
     pub screen: ScreenTime,
     pub accounts: Vec<Plan>,
@@ -488,6 +564,16 @@ pub struct State {
     pub clips: Vec<u64>,
     pub sort: Sort,
     pub clip_edit: Option<u64>,
+    pub user_notes: Vec<UserNote>,
+    pub note_open: Option<u64>,
+    pub notes_sidebar: bool,
+    pub notes_fmt_open: bool,
+    pub note_sort: NoteSort,
+    pub note_undo: Vec<String>,
+    pub note_redo: Vec<String>,
+    pub notebook_colors: BTreeMap<String, usize>,
+    pub notebook: String,
+    pub notebooks: Vec<String>,
     /// Which of them, in search, in that list and in the switcher.
     pub selected: usize,
     pub screen_day: i64,
@@ -505,6 +591,7 @@ pub struct State {
     pub desktops: Vec<os::wins::Desktop>,
     pub drag_hover_at: Option<std::time::Instant>,
     pub drag_hover_app: Option<String>,
+    pub drag_group_target: Option<String>,
     pub sensitive_expire: Vec<(u64, std::time::Instant)>,
     pub undo_cfg: Option<Config>,
     pub fonts: Vec<String>,
@@ -559,6 +646,9 @@ impl State {
             cpu: Default::default(),
             traffic: Default::default(),
             top: vec![],
+            downloads: vec![],
+            last_download: None,
+            stopwatch: (None, Duration::ZERO),
             notes: vec![],
             notes_denied: false,
             toast: None,
@@ -571,6 +661,8 @@ impl State {
             events: vec![],
             own: vec![],
             todos: vec![],
+            todo_today: false,
+            world_clock_add: false,
             stash: Default::default(),
             screen: Default::default(),
             accounts: vec![],
@@ -591,6 +683,16 @@ impl State {
             clips: vec![],
             sort: Sort::All,
             clip_edit: None,
+            user_notes: load_user_notes(),
+            note_open: None,
+            notes_sidebar: true,
+            notes_fmt_open: false,
+            note_sort: NoteSort::Modified,
+            note_undo: vec![],
+            note_redo: vec![],
+            notebook_colors: BTreeMap::new(),
+            notebook: "Notes".into(),
+            notebooks: vec!["Notes".into(), "Work".into(), "Ideas".into(), "Recipes".into()],
             selected: 0,
             screen_day: 0,
             wifi_ask: None,
@@ -606,9 +708,16 @@ impl State {
             desktops: os::wins::desktops(),
             drag_hover_at: None,
             drag_hover_app: None,
+            drag_group_target: None,
             sensitive_expire: vec![],
             undo_cfg: None,
             fonts: vec![],
+        }
+    }
+    pub fn stopwatch_elapsed(&self) -> Duration {
+        match self.stopwatch {
+            (Some(start), base) => base + start.elapsed(),
+            (None, base) => base,
         }
     }
     pub fn today(&self) -> Date {
@@ -710,12 +819,8 @@ impl State {
             Pill::Toast
         } else if self.code.as_ref().is_some_and(|c| c.until > now) {
             Pill::Code
-        } else if self.timer.is_some() {
-            Pill::Timer
         } else if self.track.as_ref().is_some_and(|t| t.playing) {
             Pill::Media
-        } else if let Some((start, title)) = self.next_event() {
-            Pill::Next(start, title.into())
         } else if !self.busy_agents().is_empty() {
             Pill::Agents
         } else if self.track.is_some() {
@@ -743,7 +848,7 @@ impl State {
         t.windows.iter().any(|w| self.attention.contains(w)) || !t.windows.is_empty() && self.t3().is_some_and(|a| a.id == t.id) && self.agents.iter().flatten().any(|a| a.phase.waits())
     }
     /// The first event starting within the hour, own ones included.
-    fn next_event(&self) -> Option<(i64, &str)> {
+    pub fn next_event(&self) -> Option<(i64, &str)> {
         let events = self.events.iter().filter(|e| !e.all_day).map(|e| (e.start, e.title.as_str()));
         // Without a time they are kept at midnight.
         let own = self.own.iter().filter(|e| minutes(e.start) != 0).map(|e| (e.start, e.title.as_str()));
@@ -765,6 +870,112 @@ impl State {
     pub fn unread(&self) -> usize {
         self.notes.len()
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserNote {
+    pub id: u64,
+    pub notebook: String,
+    pub title: String,
+    pub body: String,
+    pub updated: i64,
+    pub created: i64,
+    pub pinned: bool,
+    pub trashed: bool,
+}
+
+impl UserNote {
+    pub fn display_title(&self) -> String {
+        let t = self.title.trim();
+        if !t.is_empty() && t != "Untitled" && t != "Untitled note" {
+            return t.to_owned();
+        }
+        let first = self.body.lines().next().unwrap_or("").trim();
+        if !first.is_empty() {
+            first.to_owned()
+        } else {
+            "Untitled note".to_owned()
+        }
+    }
+}
+
+pub fn notes_dir() -> std::path::PathBuf {
+    os::util::data_dir().join("notes")
+}
+
+pub fn load_user_notes() -> Vec<UserNote> {
+    let dir = notes_dir();
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("txt") {
+            continue;
+        }
+        let Some(id) = p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        let updated = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs() as i64);
+        let mut nb = "Notes".to_owned();
+        let mut created = updated;
+        let mut pinned = false;
+        let mut trashed = false;
+        let mut rest_text = text.as_str();
+        loop {
+            if let Some(after) = rest_text.strip_prefix("#notebook:") {
+                let mut l = after.splitn(2, '\n');
+                nb = l.next().unwrap_or("Notes").trim().to_owned();
+                rest_text = l.next().unwrap_or("");
+            } else if let Some(after) = rest_text.strip_prefix("#created:") {
+                let mut l = after.splitn(2, '\n');
+                if let Ok(v) = l.next().unwrap_or("").trim().parse::<i64>() {
+                    created = v;
+                }
+                rest_text = l.next().unwrap_or("");
+            } else if let Some(after) = rest_text.strip_prefix("#pinned:") {
+                let mut l = after.splitn(2, '\n');
+                pinned = l.next().unwrap_or("").trim() == "1";
+                rest_text = l.next().unwrap_or("");
+            } else if let Some(after) = rest_text.strip_prefix("#trashed:") {
+                let mut l = after.splitn(2, '\n');
+                trashed = l.next().unwrap_or("").trim() == "1";
+                rest_text = l.next().unwrap_or("");
+            } else {
+                break;
+            }
+        }
+        let mut lines = rest_text.splitn(2, '\n');
+        let first = lines.next().unwrap_or("").trim().to_owned();
+        let rest = lines.next().unwrap_or("").to_owned();
+        let title = if first == "Untitled" || first == "Untitled note" { String::new() } else { first };
+        out.push(UserNote { id, notebook: nb, title, body: rest, updated, created, pinned, trashed });
+    }
+    out.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.updated.cmp(&a.updated)).then_with(|| b.id.cmp(&a.id)));
+    out
+}
+
+pub fn save_user_note(note: &UserNote) {
+    let dir = notes_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let mut header = format!("#notebook:{}\n#created:{}\n", note.notebook, note.created);
+    if note.pinned {
+        header += "#pinned:1\n";
+    }
+    if note.trashed {
+        header += "#trashed:1\n";
+    }
+    let content = format!("{header}{}\n{}", note.title, note.body);
+    let _ = std::fs::write(dir.join(format!("{}.txt", note.id)), content);
+}
+
+pub fn delete_user_note(id: u64) {
+    let _ = std::fs::remove_file(notes_dir().join(format!("{id}.txt")));
 }
 
 #[cfg(test)]
@@ -811,9 +1022,9 @@ mod tests {
         let own = |title: &str, start| OwnEvent { title: title.into(), start };
         st.now = d.at(14 * 60 + 30);
         st.own = vec![own("Later", d.at(16 * 60)), own("Dentist", d.at(15 * 60))];
-        assert_eq!(st.pill(), Pill::Next(d.at(15 * 60), "Dentist".into()));
+        assert_eq!(st.next_event(), Some((d.at(15 * 60), "Dentist")));
         st.events = vec![Event { title: "Call".into(), place: String::new(), start: d.at(14 * 60 + 45), end: d.at(15 * 60), all_day: false }];
-        assert_eq!(st.pill(), Pill::Next(d.at(14 * 60 + 45), "Call".into()));
+        assert_eq!(st.next_event(), Some((d.at(14 * 60 + 45), "Call")));
         // One without a time is kept at midnight, and does not start then.
         st.now = d.at(23 * 60 + 30);
         st.own = vec![own("Birthday", d.add(1).at(0))];

@@ -32,7 +32,13 @@ pub fn row<K: Copy>(items: &[Item<K>], width: f32, gap: f32) -> Vec<Placed<K>> {
 pub fn grow<K: Copy + PartialEq>(row: &[Placed<K>], who: K, w: f32, hold: f32, width: f32, gap: f32, margin: f32) -> Vec<Placed<K>> {
     let Some(at) = row.iter().position(|p| p.kind == who) else { return row.to_vec() };
     let (old, last) = (row[at], (width - margin - w).max(margin));
-    let new = Placed { x: (old.x + (old.w - w) * hold).round().clamp(margin, last), w, ..old };
+    let left_w: f32 = row[..at].iter().map(|p| p.w + gap).sum();
+    let right_w: f32 = row[at + 1..].iter().map(|p| gap + p.w).sum();
+    let min_x = margin + left_w;
+    let max_x = width - margin - w - right_w;
+    let anchor = (old.x + (old.w - w) * hold).round();
+    let nx = if min_x <= max_x { anchor.clamp(min_x, max_x) } else { anchor.clamp(margin, last) };
+    let new = Placed { x: nx, w, ..old };
     let mut out = vec![new];
     let mut x = new.x;
     for p in row[..at].iter().rev() {

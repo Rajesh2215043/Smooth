@@ -26,6 +26,12 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             let keys = if preview_player(st, id).is_some() { TRANSPORT } else { 0.0 };
             (cols * 236.0 + 20.0, (n.div_ceil(4) as f32 * 176.0 + 20.0 + keys).min(max))
         }
+        What::AppGroup(id) => {
+            let n = st.cfg.bar.app_group(id).map_or(1, |g| g.apps.len()).max(1);
+            let cols = n.min(4).max(2) as f32;
+            let rows = n.div_ceil(4).max(1) as f32;
+            (cols * 72.0 + 32.0, (rows * 66.0 + 66.0).min(max))
+        }
         What::Widget(i) => match i {
             Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
@@ -58,6 +64,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
     let i = match w {
         What::Weather => return weather(ui, a),
         What::Windows(id) => return app_windows(ui, id),
+        What::AppGroup(id) => return app_group(ui, id),
         What::Carried(h) => {
             if let Some(w) = st.wins.iter().find(|w| w.hwnd == *h) {
                 preview(ui, w, ui.p.area(), false, None);
@@ -538,6 +545,55 @@ pub fn body(ui: &mut Ui, w: &What) {
             }
             let name = smooth_platform::util::file_stem(p);
             ui.spot(r, &name, 12.0, Act::Wallpaper(p.clone()));
+        }
+    }
+}
+
+fn app_group(ui: &mut Ui, id: &str) {
+    let (st, c) = (ui.st, ui.c);
+    let mut a = ui.p.area().inset(16.0, 14.0);
+    let Some(grp) = st.cfg.bar.app_group(id) else {
+        ui.center("Empty folder", a, 13.0, 400, c.dim);
+        return;
+    };
+    let mut header = a.cut_top(34.0);
+    let del_r = header.cut_right(32.0);
+    header.cut_right(8.0);
+    ui.field(header, Field::AppGroupName, "Folder name", Some(g::FOLDER), 13.5);
+    let del = ui.spot(del_r, "Ungroup folder", 10.0, Act::DeleteAppGroup(id.to_owned()));
+    del.tip = Some("Ungroup folder".into());
+    ui.p.icon(g::DELETE, del_r, 14.0, c.dim);
+    a.cut_top(10.0);
+
+    let cols = grp.apps.len().min(4).max(1);
+    let cell_w = a.w / cols as f32;
+    let cell_h = 64.0;
+    for (idx, app_id) in grp.apps.iter().enumerate() {
+        let col = (idx % 4) as f32;
+        let row = (idx / 4) as f32;
+        let cell = rect(a.x + col * cell_w, a.y + row * cell_h, cell_w, cell_h);
+        if cell.bottom() > a.bottom() + 4.0 {
+            break;
+        }
+        let name = st.app_name(app_id);
+        let s = ui.spot(cell.inset(3.0, 3.0), &name, 12.0, Act::App(app_id.clone()));
+        s.tip = Some(name.clone());
+        s.alt = Act::Open(What::Menu(Menu::App(app_id.clone())));
+
+        let rm_r = rect(cell.right() - 20.0, cell.y + 4.0, 16.0, 16.0);
+        let rm = ui.spot(rm_r, "Remove from folder", 8.0, Act::RemoveFromGroup(id.to_owned(), app_id.clone()));
+        rm.tip = Some("Remove from folder".into());
+        ui.p.icon(g::CLOSE, rm_r, 10.0, c.dim);
+
+        let icon_r = cell.center(36.0, 36.0);
+        let key = st.cfg.bar.icons.get(app_id).unwrap_or(app_id);
+        match st.icon(key) {
+            Some(b) => ui.p.image(&b, icon_r, 8.0, 1.0),
+            None => ui.p.fill(icon_r, 9.0, c.accent.alpha(0.25)),
+        }
+        let open = st.tasks.iter().any(|t| t.id == *app_id && !t.windows.is_empty());
+        if open {
+            ui.p.fill(rect(cell.cx() - 3.0, icon_r.bottom() + 3.0, 6.0, 3.0), 1.5, c.accent);
         }
     }
 }
